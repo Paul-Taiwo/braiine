@@ -16,7 +16,7 @@ beforeAll(() => {
       DATABASE_URL: process.env.DATABASE_URL
     }
   });
-});
+}, 90_000);
 
 describe("SearchInputSchema scope validation", () => {
   it("accepts empty scope (broad search within tenant)", () => {

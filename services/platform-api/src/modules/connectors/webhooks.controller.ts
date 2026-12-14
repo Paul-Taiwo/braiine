@@ -46,21 +46,30 @@ export class ConnectorWebhooksController {
         select: { id: true, tenantId: true },
       });
       for (const connection of connections) {
-        const known = await this.prisma.client.syncedDocument.findFirst({
-          where: { tenantId: connection.tenantId, externalId: event.entityExternalId, deletedAt: null },
+        const documents = await this.prisma.client.syncedDocument.findMany({
+          where: {
+            tenantId: connection.tenantId,
+            externalId: event.entityExternalId,
+            deletedAt: null,
+            syncRoot: { connectionId: connection.id, deletedAt: null },
+          },
           select: { syncRootId: true },
         });
-        if (known) {
-          await this.syncEnqueuer.enqueueSyncRoot(known.syncRootId, 'webhook');
-        } else {
+        const roots = await this.prisma.client.syncRoot.findMany({
+          where: { connectionId: connection.id, externalId: event.entityExternalId, deletedAt: null },
+          select: { id: true },
+        });
+        const targets = new Set([...documents.map((d) => d.syncRootId), ...roots.map((r) => r.id)]);
+        if (targets.size === 0) {
           // Unknown entity: fan out to the connection's roots (capped; queue dedupes).
-          const roots = await this.prisma.client.syncRoot.findMany({
+          const all = await this.prisma.client.syncRoot.findMany({
             where: { connectionId: connection.id, deletedAt: null },
             select: { id: true },
           });
-          for (const root of roots) {
-            await this.syncEnqueuer.enqueueSyncRoot(root.id, 'webhook');
-          }
+          for (const root of all) targets.add(root.id);
+        }
+        for (const rootId of targets) {
+          await this.syncEnqueuer.enqueueSyncRoot(rootId, 'webhook');
         }
       }
     }

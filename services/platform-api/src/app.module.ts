@@ -21,11 +21,7 @@ import { ConnectorsModule } from './modules/connectors/connectors.module.js';
     PrismaModule,
     RedisModule,
     ContentCacheModule,
-    ThrottlerModule.forRoot([
-      { name: 'default', ttl: 60000, limit: 100 },
-      { name: 'auth', ttl: 60000, limit: 10 },
-      { name: 'key-creation', ttl: 60000, limit: 5 },
-    ]),
+    ThrottlerModule.forRoot([{ name: 'default', ttl: 60000, limit: 100 }]),
     HealthModule,
     AuthModule,
     DashboardModule,

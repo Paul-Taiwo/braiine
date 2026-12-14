@@ -31,6 +31,7 @@ export type SignableClaims = {
   tenant_id: string;
   personal_tenant_id?: string;
   client_id?: string;
+  session_id?: string;
   roles: string[];
   scopes: readonly string[] | string[];
 };
@@ -47,6 +48,7 @@ export function signClaims(payload: SignableClaims, secret: string, options: { e
       tenant_id: payload.tenant_id,
       personal_tenant_id: payload.personal_tenant_id,
       client_id: payload.client_id,
+      session_id: payload.session_id,
       roles: payload.roles,
       scopes: [...payload.scopes],
     },

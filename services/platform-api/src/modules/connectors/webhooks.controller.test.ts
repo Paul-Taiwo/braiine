@@ -71,5 +71,39 @@ describe("connector webhooks", () => {
     await controller.handle("fake", { workspaceId, entityId: "page-unknown" }, req({ workspaceId, entityId: "page-unknown" }));
     expect(enqueue).toHaveBeenCalledTimes(2);
     expect(enqueue.mock.calls.map((c) => c[0]).sort()).toEqual([rootA.id, rootB.id].sort());
+
+    const otherConn = await prisma.connection.create({
+      data: {
+        id: `conn_${randomUUID().slice(0, 8)}`, tenantId, kind: "fake",
+        credentialsEncrypted: "x", createdBy: "u", externalWorkspaceId: `${workspaceId}-other`
+      }
+    });
+    const otherRoot = await prisma.syncRoot.create({
+      data: { id: `ro_${randomUUID().slice(0, 6)}`, tenantId, connectionId: otherConn.id, externalId: "root-o", title: "O", rootType: "page" }
+    });
+    await prisma.syncedDocument.create({
+      data: {
+        id: `sd_${randomUUID().slice(0, 6)}`, tenantId, syncRootId: otherRoot.id,
+        externalId: "page-shared", externalRevision: "r1", artifactId: "art-o"
+      }
+    });
+    enqueue.mockClear();
+    await controller.handle("fake", { workspaceId, entityId: "page-shared" }, req({ workspaceId, entityId: "page-shared" }));
+    expect(enqueue.mock.calls.map((c) => c[0])).not.toContain(otherRoot.id);
+
+    await prisma.syncedDocument.create({
+      data: {
+        id: `sd_${randomUUID().slice(0, 6)}`, tenantId, syncRootId: rootB.id,
+        externalId: "page-known", externalRevision: "r1", artifactId: "art-y"
+      }
+    });
+    enqueue.mockClear();
+    await controller.handle("fake", { workspaceId, entityId: "page-known" }, req({ workspaceId, entityId: "page-known" }));
+    expect(enqueue.mock.calls.map((c) => c[0]).sort()).toEqual([rootA.id, rootB.id].sort());
+
+    enqueue.mockClear();
+    await controller.handle("fake", { workspaceId, entityId: "root-b" }, req({ workspaceId, entityId: "root-b" }));
+    expect(enqueue).toHaveBeenCalledTimes(1);
+    expect(enqueue).toHaveBeenCalledWith(rootB.id, "webhook");
   });
 });

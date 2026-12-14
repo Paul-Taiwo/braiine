@@ -17,9 +17,10 @@ export interface FakeUnit {
 }
 
 export class FakeAdapter implements ConnectorAdapter {
-  readonly kind = "fake";
+  readonly kind: string = "fake";
   private fixtures = new Map<string, FakeUnit[]>();
   public webhookValid = true;
+  public lastExchangeQuery?: Readonly<Record<string, string>>;
 
   setFixture(rootExternalId: string, units: FakeUnit[]): void {
     this.fixtures.set(rootExternalId, units);
@@ -29,7 +30,8 @@ export class FakeAdapter implements ConnectorAdapter {
     return `https://fake.example/authorize?state=${state}`;
   }
 
-  async exchangeCode(code: string) {
+  async exchangeCode(code: string, query?: Readonly<Record<string, string>>) {
+    this.lastExchangeQuery = query;
     return {
       credentials: { accessToken: `fake-token-${code}` },
       externalWorkspaceId: "fake-workspace",

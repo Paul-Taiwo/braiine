@@ -8,6 +8,7 @@ export type SessionUserContext = {
   exp: number;
   iat: number;
   jti: string;
+  sessionId?: string;
 };
 
 export type TenantContext = {

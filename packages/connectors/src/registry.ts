@@ -6,6 +6,10 @@ export class UnknownConnectorError extends Error {
   }
 }
 
+export class ConnectorAuthError extends Error {}
+
+export const TOKEN_REQUEST_TIMEOUT_MS = 20_000;
+
 const adapters = new Map<string, ConnectorAdapter>();
 
 export function registerAdapter(adapter: ConnectorAdapter): void {

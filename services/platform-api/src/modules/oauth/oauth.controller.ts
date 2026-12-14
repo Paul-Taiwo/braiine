@@ -11,6 +11,7 @@ import {
   Res,
 } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
 import type { Request, Response } from 'express';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { renderConsentPage } from './consent.template.js';
@@ -52,6 +53,7 @@ export class OAuthController {
 
   @ApiOperation({ summary: 'Register a new MCP client (RFC 7591 dynamic client registration)' })
   @Post('oauth/register')
+  @Throttle({ default: { ttl: 60000, limit: 5 } })
   @HttpCode(201)
   async register(@Body() body: RegisterClientDto) {
     return this.oauth.registerClient(body);
@@ -83,7 +85,7 @@ export class OAuthController {
       code_challenge_method,
     });
 
-    const session = this.oauth.parseSessionFromCookie(req.cookies?.session);
+    const session = await this.oauth.parseSessionFromCookie(req.cookies?.session);
     if (!session) {
       const frontend = process.env.FRONTEND_URL ?? 'http://localhost:8761';
       const returnTo = `${externalIssuer(req)}${req.originalUrl}`;
@@ -171,7 +173,7 @@ export class OAuthController {
       code_challenge_method: body.code_challenge_method,
     });
 
-    const session = this.oauth.parseSessionFromCookie(req.cookies?.session);
+    const session = await this.oauth.parseSessionFromCookie(req.cookies?.session);
     if (!session) {
       const frontend = process.env.FRONTEND_URL ?? 'http://localhost:8761';
       res.redirect(302, `${frontend}/signin`);

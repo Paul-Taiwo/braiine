@@ -1,4 +1,5 @@
-import { prisma } from "@one-brain/db";
+import { continuityNow } from "@one-brain/continuity-writes";
+import { prisma, type EventResourceDenials } from "@one-brain/db";
 import { Prisma } from "@prisma/client";
 import type {
   ContextPacketInput,
@@ -44,10 +45,11 @@ async function relevanceIds(
   actorId: string,
   limit: number,
 ): Promise<string[]> {
+  const visibleToActor = Prisma.sql`AND (scope_type != 'individual' OR scope_id = ${actorId})`;
   const scopeClause =
     table === "facts"
-      ? Prisma.sql`AND (valid_until IS NULL OR valid_until > now()) AND (scope_type != 'individual' OR scope_id = ${actorId})`
-      : Prisma.empty;
+      ? Prisma.sql`AND (valid_from IS NULL OR valid_from <= ${continuityNow()}) AND (valid_until IS NULL OR valid_until > ${continuityNow()}) ${visibleToActor}`
+      : Prisma.sql`AND status <> 'archived' ${visibleToActor}`;
   const rows = await prisma.$queryRaw<Array<{ id: string }>>`
     SELECT id FROM ${Prisma.raw(table)}
     WHERE tenant_id = ANY(${tenantIds}::text[])
@@ -73,7 +75,7 @@ function dedupeById<T extends { id: string }>(rows: T[]): T[] {
   return out;
 }
 
-async function buildStructuredHits(input: SearchInput): Promise<StructuredHit[]> {
+async function buildStructuredHits(input: SearchInput, denials: EventResourceDenials = {}): Promise<StructuredHit[]> {
   const tenantIds = input.additionalTenantIds?.length
     ? [input.tenantId, ...input.additionalTenantIds]
     : [input.tenantId];
@@ -81,11 +83,17 @@ async function buildStructuredHits(input: SearchInput): Promise<StructuredHit[]>
   const N = Math.max(input.limit * 3, 30);
   const orQuery = orTsQuery(input.query);
 
+  const visibleToActor = { OR: [{ scopeType: { not: "individual" } }, { scopeId: input.actorId }] };
   const factWhere: Prisma.FactWhereInput = {
     tenantId: tenantFilter,
-    OR: [{ validUntil: null }, { validUntil: { gt: new Date() } }],
-    AND: [{ OR: [{ scopeType: { not: "individual" } }, { scopeId: input.actorId }] }]
+    OR: [{ validUntil: null }, { validUntil: { gt: continuityNow() } }],
+    AND: [
+      { OR: [{ validFrom: null }, { validFrom: { lte: continuityNow() } }] },
+      visibleToActor
+    ]
   };
+  const decisionWhere: Prisma.DecisionWhereInput = { tenantId: tenantFilter, status: { not: "archived" }, ...visibleToActor };
+  const taskWhere: Prisma.TaskWhereInput = { tenantId: tenantFilter, status: { not: "archived" }, ...visibleToActor };
   const factSelect = { id: true, key: true, valueJson: true, confidence: true, sourceRef: true, updatedAt: true, projectId: true };
   const decisionSelect = { id: true, title: true, rationale: true, sourceRef: true, createdAt: true, projectId: true };
   const taskSelect = { id: true, title: true, status: true, sourceRef: true, updatedAt: true, projectId: true };
@@ -99,18 +107,18 @@ async function buildStructuredHits(input: SearchInput): Promise<StructuredHit[]>
     timeline
   ] = await Promise.all([
     prisma.fact.findMany({ where: factWhere, orderBy: { updatedAt: "desc" }, take: N, select: factSelect }),
-    prisma.decision.findMany({ where: { tenantId: tenantFilter }, orderBy: { createdAt: "desc" }, take: N, select: decisionSelect }),
-    prisma.task.findMany({ where: { tenantId: tenantFilter }, orderBy: { updatedAt: "desc" }, take: N, select: taskSelect }),
+    prisma.decision.findMany({ where: decisionWhere, orderBy: { createdAt: "desc" }, take: N, select: decisionSelect }),
+    prisma.task.findMany({ where: taskWhere, orderBy: { updatedAt: "desc" }, take: N, select: taskSelect }),
     orQuery ? relevanceIds("facts", tenantIds, orQuery, input.actorId, N) : Promise.resolve([]),
     orQuery ? relevanceIds("decisions", tenantIds, orQuery, input.actorId, N) : Promise.resolve([]),
     orQuery ? relevanceIds("tasks", tenantIds, orQuery, input.actorId, N) : Promise.resolve([]),
-    fetchTimeline({ tenantId: input.tenantId, actorId: input.actorId, target: input.query, limit: Math.max(input.limit * 2, 20) })
+    fetchTimeline({ tenantId: input.tenantId, actorId: input.actorId, target: input.query, limit: Math.max(input.limit * 2, 20) }, denials)
   ]);
 
   const [factsRel, decisionsRel, tasksRel] = await Promise.all([
     factRelIds.length ? prisma.fact.findMany({ where: { ...factWhere, id: { in: factRelIds } }, select: factSelect }) : Promise.resolve([]),
-    decisionRelIds.length ? prisma.decision.findMany({ where: { tenantId: tenantFilter, id: { in: decisionRelIds } }, select: decisionSelect }) : Promise.resolve([]),
-    taskRelIds.length ? prisma.task.findMany({ where: { tenantId: tenantFilter, id: { in: taskRelIds } }, select: taskSelect }) : Promise.resolve([])
+    decisionRelIds.length ? prisma.decision.findMany({ where: { ...decisionWhere, id: { in: decisionRelIds } }, select: decisionSelect }) : Promise.resolve([]),
+    taskRelIds.length ? prisma.task.findMany({ where: { ...taskWhere, id: { in: taskRelIds } }, select: taskSelect }) : Promise.resolve([])
   ]);
 
   const facts = dedupeById([...factsRecent, ...factsRel]);
@@ -189,15 +197,20 @@ async function buildStructuredHits(input: SearchInput): Promise<StructuredHit[]>
   );
 }
 
-export async function hybridRetrieve(input: SearchInput): Promise<RetrievalHit[]> {
+export async function hybridRetrieve(input: SearchInput, denials: EventResourceDenials = {}): Promise<RetrievalHit[]> {
   const [structuredHits, vectorHits, bm25Hits] = await Promise.all([
-    buildStructuredHits(input),
+    buildStructuredHits(input, denials),
     buildVectorHits(input),
     buildBm25Hits(input)
   ]);
   const merged = new Map<string, RetrievalHit>();
+  const allowed = (hit: { type: string; id: string }): boolean => {
+    const denial = denials[hit.type as keyof EventResourceDenials];
+    return !denial?.all && !denial?.ids.includes(hit.id);
+  };
 
   for (const hit of structuredHits) {
+    if (!allowed(hit)) continue;
     const key = `${hit.type}:${hit.id}`;
     const structured = lexicalScore(hit.text, input.query);
     const recency = typedRecencyScore(hit.updatedAt, hit.type);
@@ -214,6 +227,7 @@ export async function hybridRetrieve(input: SearchInput): Promise<RetrievalHit[]
   }
 
   for (const hit of vectorHits) {
+    if (!allowed(hit)) continue;
     const key = `${hit.type}:${hit.id}`;
     const existing = merged.get(key);
 
@@ -245,6 +259,7 @@ export async function hybridRetrieve(input: SearchInput): Promise<RetrievalHit[]
   // max rank (ts_rank values are ≪ 1) rather than flooring the divisor at 1.
   const maxBm25 = bm25Hits.length ? Math.max(...bm25Hits.map((h) => h.rank)) : 1;
   for (const bm25 of bm25Hits) {
+    if (!allowed(bm25)) continue;
     const key = `${bm25.type}:${bm25.id}`;
     const existing = merged.get(key);
     const bm25Boost = (bm25.rank / (maxBm25 || 1)) * 0.6;
@@ -279,7 +294,8 @@ export async function hybridRetrieve(input: SearchInput): Promise<RetrievalHit[]
           tenantId: input.tenantId,
           id: { in: expanded.map((e) => e.id) },
           AND: [
-            { OR: [{ validUntil: null }, { validUntil: { gt: new Date() } }] },
+            { OR: [{ validFrom: null }, { validFrom: { lte: continuityNow() } }] },
+            { OR: [{ validUntil: null }, { validUntil: { gt: continuityNow() } }] },
             { OR: [{ scopeType: { not: "individual" } }, { scopeId: input.actorId }] }
           ]
         },
@@ -287,6 +303,7 @@ export async function hybridRetrieve(input: SearchInput): Promise<RetrievalHit[]
       });
 
       for (const fact of expandedFacts) {
+        if (!allowed({ type: "fact", id: fact.id })) continue;
         const key = `fact:${fact.id}`;
         if (!merged.has(key)) {
           const text = `${fact.key}: ${JSON.stringify((fact.valueJson as { value?: unknown })?.value ?? fact.valueJson)}`;
@@ -317,13 +334,30 @@ export async function hybridRetrieve(input: SearchInput): Promise<RetrievalHit[]
   return top;
 }
 
-export async function hybridSearch(input: SearchInput): Promise<SearchOutput> {
-  const hits = await hybridRetrieve(input);
+export async function hybridSearch(input: SearchInput, denials: EventResourceDenials = {}): Promise<SearchOutput> {
+  const hits = await hybridRetrieve(input, denials);
+  const tenantIds = [input.tenantId, ...(input.additionalTenantIds ?? [])];
+  const factIds = hits.filter((hit) => hit.type === "fact").map((hit) => hit.id);
+  const decisionIds = hits.filter((hit) => hit.type === "decision").map((hit) => hit.id);
+  const [facts, decisions] = await Promise.all([
+    factIds.length ? prisma.fact.findMany({ where: { tenantId: { in: tenantIds }, id: { in: factIds } },
+      select: { id: true, revision: true } }) : Promise.resolve([]),
+    decisionIds.length ? prisma.decision.findMany({ where: { tenantId: { in: tenantIds }, id: { in: decisionIds } },
+      select: { id: true, revision: true } }) : Promise.resolve([])
+  ]);
+  const revisions = new Map([
+    ...facts.map((fact) => [`fact:${fact.id}`, fact.revision] as const),
+    ...decisions.map((decision) => [`decision:${decision.id}`, decision.revision] as const)
+  ]);
   return {
     query: input.query,
-    hits: hits.map((hit) => ({
+    hits: hits.filter((hit) => hit.type !== "fact" && hit.type !== "decision" ||
+      revisions.has(`${hit.type}:${hit.id}`)).map((hit) => ({
       id: hit.id,
       type: hit.type,
+      ...((hit.type === "fact" || hit.type === "decision")
+        ? { revision: revisions.get(`${hit.type}:${hit.id}`) }
+        : {}),
       text: hit.text,
       score: Number(hit.score.toFixed(4)),
       citation: hit.citation
@@ -375,7 +409,7 @@ export async function compileCandidateSet(input: ContextPacketInput): Promise<{
     sourceRef: hit.citation,
     payloadJson: { text: hit.text, score: hit.score },
     idempotencyKey: `retrieved-${hit.id}`,
-    createdAt: new Date().toISOString()
+    createdAt: continuityNow().toISOString()
   }));
 
   return { facts, decisions, tasks, events };

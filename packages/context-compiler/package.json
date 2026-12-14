@@ -15,6 +15,7 @@
     "test": "vitest run --passWithNoTests"
   },
   "dependencies": {
+    "@one-brain/continuity-writes": "workspace:*",
     "@one-brain/contracts": "workspace:*",
     "@one-brain/ingest-service": "workspace:*",
     "@one-brain/memory-core": "workspace:*"

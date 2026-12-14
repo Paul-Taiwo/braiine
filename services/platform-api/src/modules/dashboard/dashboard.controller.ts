@@ -15,7 +15,8 @@ export class DashboardController {
   @ApiBearerAuth('access-token')
   @Get('overview')
   getOverview(@Req() req: RequestWithAuthContext) {
-    return this.dashboardService.getOverview(req.sessionUser!.tenantId);
+    const user = req.sessionUser!;
+    return this.dashboardService.getOverview(user.tenantId, user.id, user.personalTenantId);
   }
 
   @ApiOperation({ summary: 'Paginated activity feed', description: 'Returns a page of recent events with a cursor for the next page.' })
@@ -29,8 +30,11 @@ export class DashboardController {
     @Query('limit') limit?: string,
   ) {
     const parsedLimit = limit ? Number.parseInt(limit, 10) : ACTIVITY_PAGE_SIZE;
+    const user = req.sessionUser!;
     return this.dashboardService.getActivityPage(
-      req.sessionUser!.tenantId,
+      user.tenantId,
+      user.id,
+      user.personalTenantId,
       cursor,
       Number.isFinite(parsedLimit) ? parsedLimit : ACTIVITY_PAGE_SIZE,
     );

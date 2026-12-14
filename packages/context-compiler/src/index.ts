@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { ContextPacketInput, ContextPacketOutput } from "@one-brain/contracts";
 import { compileCandidateSet } from "@one-brain/memory-core";
 import { listConventions, prisma } from "@one-brain/ingest-service";
+import { selectEvidenceWithinBudget } from "./budget.js";
 
 // Facts below this confidence threshold are excluded from context packets
 // to avoid surfacing low-quality or speculative data.
@@ -88,45 +89,15 @@ export async function compileContextPacket(input: ContextPacketInput): Promise<C
     status: t.status
   }));
 
-  const allCitations = [
-    ...facts.map((f) => ({ id: f.id, ref: `fact://${f.id}` })),
-    ...decisions.map((d) => ({ id: d.id, ref: `decision://${d.id}` })),
-    ...tasks.map((t) => ({ id: t.id, ref: `task://${t.id}` }))
-  ];
-
-  const maxItems = Math.max(3, Math.floor(input.budget.maxTokens / 45));
-  const boundedFacts = facts.slice(0, Math.max(1, Math.floor(maxItems * 0.45)));
-  const boundedDecisions = decisions.slice(0, Math.max(1, Math.floor(maxItems * 0.25)));
-  const boundedTasks = tasks.slice(0, Math.max(1, Math.floor(maxItems * 0.3)));
-
-  const citationsFor = () =>
-    allCitations.filter(
-      (citation) =>
-        boundedFacts.some((fact) => fact.id === citation.id) ||
-        boundedDecisions.some((decision) => decision.id === citation.id) ||
-        boundedTasks.some((task) => task.id === citation.id)
-    );
-  const estimateFor = (citations: typeof allCitations) =>
-    Math.ceil(JSON.stringify({ boundedFacts, boundedDecisions, boundedTasks, boundedCitations: citations }).length / 4);
-
-  // Enforce the token budget: drop the lowest-ranked item (arrays are already in
-  // rank order) until the estimate fits, or nothing is left to drop.
-  let boundedCitations = citationsFor();
-  let estimatedTokens = estimateFor(boundedCitations);
-  while (estimatedTokens > input.budget.maxTokens) {
-    const largest = [boundedTasks, boundedDecisions, boundedFacts]
-      .filter((arr) => arr.length > 0)
-      .sort((a, b) => b.length - a.length)[0];
-    if (!largest) break;
-    largest.pop();
-    boundedCitations = citationsFor();
-    estimatedTokens = estimateFor(boundedCitations);
-  }
-
-  const keptItems = boundedFacts.length + boundedDecisions.length + boundedTasks.length;
-  const totalItems = facts.length + decisions.length + tasks.length;
-  const droppedItems = totalItems - keptItems;
-  const truncationApplied = droppedItems > 0 || estimatedTokens > input.budget.maxTokens;
+  const {
+    boundedFacts,
+    boundedDecisions,
+    boundedTasks,
+    boundedCitations,
+    estimatedTokens,
+    droppedItems,
+    truncationApplied
+  } = selectEvidenceWithinBudget(facts, decisions, tasks, input.budget.maxTokens);
 
   // 1-hop graph expansion: follow mentions/affects edges from bounded result IDs
   const seedIds = [

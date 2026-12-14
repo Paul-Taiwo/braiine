@@ -63,9 +63,15 @@ export const SearchOutputSchema = z.object({
     z.object({
       id: z.string(),
       type: z.enum(["fact", "decision", "task", "event"]),
+      revision: z.number().int().positive().optional(),
       text: z.string(),
       score: z.number(),
       citation: z.string()
+    }).superRefine((hit, context) => {
+      if ((hit.type === "fact" || hit.type === "decision") && hit.revision === undefined) {
+        context.addIssue({ code: z.ZodIssueCode.custom, path: ["revision"],
+          message: "Revision is required for fact and decision hits" });
+      }
     })
   ),
   notices: z.array(z.string()).optional()
@@ -122,8 +128,10 @@ export const ResumeStateOutputSchema = z.object({
   summary: z.string(),
   openCommitments: z.array(z.object({
     id: z.string(),
+    citation: z.string().optional(),
     title: z.string(),
     status: z.string(),
+    revision: z.number().int().positive().optional(),
     ownerId: z.string().nullable()
   })),
   recentEvents: z.array(z.object({
@@ -132,6 +140,10 @@ export const ResumeStateOutputSchema = z.object({
     createdAt: z.string()
   })),
   conventions: z.array(ConventionSchema),
+  possibleDuplicates: z.array(z.object({
+    id: z.string(), factCitation: z.string(), candidateCitation: z.string(),
+    similarity: z.number().min(0).max(1), detectedAt: z.string().datetime({ offset: true })
+  })).default([]),
   gaps: z.array(z.string()),
   notices: z.array(z.string()).optional()
 });
@@ -151,21 +163,30 @@ export const HandoffStateOutputSchema = z.object({
   scope: SharedScopeSchema,
   handoffVersion: z.string(),
   summary: z.string(),
+  brief: z.string().optional(),
+  evidenceRefs: z.array(z.string()).default([]),
+  continuationGuidance: z.string().optional(),
   openCommitments: z.array(z.object({
     id: z.string(),
+    citation: z.string().optional(),
     title: z.string(),
     status: z.string(),
+    revision: z.number().int().positive().optional(),
     ownerId: z.string().nullable(),
     dueAt: z.string().nullable()
   })),
   recentDecisions: z.array(z.object({
     id: z.string(),
+    revision: z.number().int().positive(),
+    citation: z.string().optional(),
     title: z.string(),
     rationale: z.string().nullable(),
     status: z.string()
   })),
   keyFacts: z.array(z.object({
     id: z.string(),
+    revision: z.number().int().positive(),
+    citation: z.string().optional(),
     key: z.string(),
     valueJson: z.record(z.unknown()),
     confidence: z.number().nullable(),
@@ -178,6 +199,10 @@ export const HandoffStateOutputSchema = z.object({
     createdAt: z.string()
   })),
   conventions: z.array(ConventionSchema),
+  possibleDuplicates: z.array(z.object({
+    id: z.string(), factCitation: z.string(), candidateCitation: z.string(),
+    similarity: z.number().min(0).max(1), detectedAt: z.string().datetime({ offset: true })
+  })).default([]),
   gaps: z.array(z.string())
 });
 
@@ -196,7 +221,9 @@ export const StateDiffOutputSchema = z.object({
   scope: SharedScopeSchema,
   fromVersion: z.string(),
   toVersion: z.string(),
-  changes: z.array(z.object({ key: z.string(), kind: z.enum(["added", "updated", "removed"]), note: z.string() }))
+  changes: z.array(z.object({ key: z.string(), kind: z.enum(["added", "updated", "removed"]), note: z.string() })),
+  hasMore: z.boolean().default(false),
+  nextFromVersion: z.string().nullable().default(null)
 });
 
 export const EvidenceTraceInputSchema = z.object({
@@ -204,6 +231,7 @@ export const EvidenceTraceInputSchema = z.object({
   actorId: z.string(),
   scope: SharedScopeSchema,
   traceId: z.string(),
+  cursor: z.string().optional(),
   profile: RetrievalProfileSchema.default("audit")
 });
 
@@ -212,7 +240,9 @@ export const EvidenceTraceOutputSchema = z.object({
   actorId: z.string(),
   scope: SharedScopeSchema,
   traceId: z.string(),
-  links: z.array(z.object({ id: z.string(), source: z.string(), kind: z.string() }))
+  links: z.array(z.object({ id: z.string(), source: z.string(), kind: z.string() })),
+  hasMore: z.boolean().default(false),
+  nextCursor: z.string().nullable().default(null)
 });
 
 export const CaptureEventInputSchema = z.object({

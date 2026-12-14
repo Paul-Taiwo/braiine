@@ -1,12 +1,32 @@
-import { Logger, NotFoundException, BadRequestException } from '@nestjs/common';
-import { randomUUID } from 'node:crypto';
-import { createArtifact, parseSkillFrontmatter } from '@one-brain/ingest-service';
+import { Logger, NotFoundException, BadRequestException, ConflictException, ForbiddenException } from '@nestjs/common';
+import { createHash, randomUUID } from 'node:crypto';
+import type { Prisma } from '@prisma/client';
+import { parseSkillFrontmatter } from '@one-brain/ingest-service';
+import { authorizeWriteScope, commit, commitConventionLifecycle, commitConventionWrite,
+  ContinuityWriteError, hash, readCommitReceipt, replayCommitReceipt,
+  commitArtifactCreate, commitArtifactDelete, commitArtifactDuplicate,
+  commitArtifactLifecycle, commitArtifactTransfer, commitArtifactUpdate,
+  commitBulkDelete, commitRecord, commitRecordDelete,
+  commitRecordLifecycle, commitTransfer,
+  prepare, prepareBulkDelete, prepareConventionLifecycle,
+  dispatchArtifactOutbox, prepareArtifactCreate, prepareArtifactDelete,
+  prepareArtifactDuplicate,
+  prepareArtifactLifecycle, prepareArtifactTransfer,
+  prepareArtifactUpdate,
+  prepareConventionWrite, prepareRecordDelete,
+  prepareRecordLifecycle, prepareTaskStatusUpdate,
+  prepareTransfer, queueArtifactStorageCleanup, releaseArtifactStorageCleanup,
+  upsertFactForPrincipal,
+  type BulkDeleteItem, type FactInput } from '@one-brain/continuity-writes';
+import type { KnowledgeTaskStatusUpdate } from '@one-brain/contracts';
 import { enqueueArtifactIndexJob, type IndexEnqueuer } from './index-enqueuer.js';
 import { deleteObject, putObject, getObjectBuffer } from '@one-brain/storage';
 import type { PrismaService } from '../../infra/prisma/prisma.service.js';
 import type { ContentCacheService } from '../../infra/content-cache/content-cache.service.js';
 import type { KnowledgeItemDto, CreateKnowledgeItemDto, UpdateKnowledgeItemDto } from './dto/knowledge.dto.js';
+import { throwContinuityHttpError } from './continuity-http-error.js';
 import { resolveTenantIds, resolveWriteTenantId, classifyTenantOrigin } from './tenant-resolution.js';
+import { artifactRefKey, syncedSourceUrls } from './synced-sources.js';
 
 const ARTIFACT_TYPES = new Set(['skill', 'doc', 'data', 'template', 'persona']);
 const TYPE_ALIASES: Record<string, string> = { skills: 'skill', docs: 'doc' };
@@ -19,9 +39,13 @@ function isArtifactType(type: string): boolean {
   return ARTIFACT_TYPES.has(type);
 }
 
-// An individual-scoped item belongs to its owner. A different member who learns the
-// id must not be able to read/mutate it. Return NotFound (not Forbidden) so existence
-// isn't leaked. Org-scoped items are shared and always pass.
+function duplicateRecordId(type: 'fact' | 'convention' | 'artifact', tenantId: string,
+  userId: string, operationId: string): string {
+  return `web_${type}_${createHash('sha256').update(JSON.stringify([
+    tenantId, userId, 'duplicate', operationId,
+  ])).digest('hex').slice(0, 24)}`;
+}
+
 export function assertScopeAccess(
   row: { scopeType?: string | null; scopeId?: string | null } | null | undefined,
   requesterId: string | undefined,
@@ -32,6 +56,53 @@ export function assertScopeAccess(
   }
 }
 
+type MembershipReader = Pick<Prisma.TransactionClient, 'userTenantMembership'>;
+
+async function assertCanWriteScope(
+  db: MembershipReader,
+  tenantId: string,
+  scopeType: string,
+  scopeId: string,
+  requesterId: string,
+): Promise<void> {
+  if (scopeType === 'individual') {
+    if (scopeId !== requesterId) throw new NotFoundException('Knowledge item not found');
+    return;
+  }
+  if (scopeType !== 'org') throw new BadRequestException('Invalid knowledge scope');
+  const membership = await db.userTenantMembership.findUnique({
+    where: { userId_tenantId: { userId: requesterId, tenantId } },
+    select: { role: true },
+  });
+  if (membership?.role !== 'owner' && membership?.role !== 'admin') {
+    throw new ForbiddenException('Only owners and admins can change organization knowledge');
+  }
+}
+
+async function assertCanMutateItem(
+  prisma: PrismaService,
+  row: { tenantId: string; scopeType: string; scopeId: string } | null | undefined,
+  requesterId?: string,
+): Promise<void> {
+  assertScopeAccess(row, requesterId);
+  if (row && requesterId) {
+    await assertCanWriteScope(prisma.client, row.tenantId, row.scopeType, row.scopeId, requesterId);
+  }
+}
+
+async function assertLifecycleItem(
+  prisma: PrismaService,
+  row: { tenantId: string; scopeType: string; scopeId: string } | null | undefined,
+  requesterId?: string,
+): Promise<void> {
+  if (!row) throw new NotFoundException('Knowledge item not found');
+  await assertCanMutateItem(prisma, row, requesterId);
+}
+
+function rethrowContinuityError(error: unknown): never {
+  throwContinuityHttpError(error);
+}
+
 export async function getKnowledgeItem(prisma: PrismaService, id: string, rawType: string, tenantId: string, contentCache?: ContentCacheService, personalTenantId?: string, requesterId?: string): Promise<KnowledgeItemDto> {
   const type = normalizeType(rawType);
   const tenantIds = resolveTenantIds(tenantId, personalTenantId);
@@ -40,13 +111,15 @@ export async function getKnowledgeItem(prisma: PrismaService, id: string, rawTyp
     const a = await prisma.client.artifact.findFirst({ where: { id, tenantId: { in: tenantIds }, artifactType: type } });
     if (!a) throw new NotFoundException('Knowledge item not found');
     assertScopeAccess(a, requesterId);
+    const ref = { tenantId: a.tenantId, artifactId: a.id };
+    const sourceUrl = (await syncedSourceUrls(prisma, [ref])).get(artifactRefKey(ref));
 
     let fullContent = a.description ?? '';
     if (contentCache && a.storageKey) {
       try {
         fullContent = await contentCache.getContent(a.storageKey);
-      } catch {
-        // Best-effort cache fetch — fall back to description-only.
+      } catch (error) {
+        console.warn('[knowledge] content cache read failed', error);
       }
     }
 
@@ -57,7 +130,8 @@ export async function getKnowledgeItem(prisma: PrismaService, id: string, rawTyp
       scope: { type: a.scopeType, id: a.scopeId },
       tenantOrigin: classifyTenantOrigin(a.tenantId, personalTenantId),
       createdAt: a.createdAt.toISOString(), updatedAt: a.updatedAt.toISOString(),
-      metadata: { visibility: a.visibility, storageKey: a.storageKey, parsedMeta: a.parsedMeta },
+      metadata: { visibility: a.visibility, parsedMeta: a.parsedMeta,
+        ...(sourceUrl ? { externalUrl: sourceUrl } : {}) },
     };
   }
 
@@ -69,10 +143,11 @@ export async function getKnowledgeItem(prisma: PrismaService, id: string, rawTyp
       return {
         id: f.id, type: 'fact', title: f.key,
         summary: JSON.stringify(f.valueJson ?? ''),
-        scope: { type: 'individual', id: f.storedBy ?? tenantId },
+        scope: { type: f.scopeType, id: f.scopeId },
         tenantOrigin: classifyTenantOrigin(f.tenantId, personalTenantId),
         createdAt: f.createdAt.toISOString(), updatedAt: f.updatedAt.toISOString(),
-        metadata: { valueJson: f.valueJson, confidence: f.confidence?.toNumber() ?? null, category: f.category },
+        metadata: { valueJson: f.valueJson, confidence: f.confidence?.toNumber() ?? null,
+          category: f.category, revision: f.revision },
       };
     }
     case 'decision': {
@@ -85,7 +160,7 @@ export async function getKnowledgeItem(prisma: PrismaService, id: string, rawTyp
         scope: { type: d.scopeType, id: d.scopeId },
         tenantOrigin: classifyTenantOrigin(d.tenantId, personalTenantId),
         createdAt: d.createdAt.toISOString(), updatedAt: d.createdAt.toISOString(),
-        metadata: { rationale: d.rationale, status: d.status },
+        metadata: { rationale: d.rationale, status: d.status, revision: d.revision },
       };
     }
     case 'task': {
@@ -98,7 +173,7 @@ export async function getKnowledgeItem(prisma: PrismaService, id: string, rawTyp
         scope: { type: t.scopeType, id: t.scopeId },
         tenantOrigin: classifyTenantOrigin(t.tenantId, personalTenantId),
         createdAt: t.createdAt.toISOString(), updatedAt: t.updatedAt.toISOString(),
-        metadata: { status: t.status, assigneeId: t.assigneeId, dueAt: t.dueAt?.toISOString() ?? null },
+        metadata: { status: t.status, revision: t.revision, assigneeId: t.assigneeId, dueAt: t.dueAt?.toISOString() ?? null },
       };
     }
     case 'convention': {
@@ -119,121 +194,315 @@ export async function getKnowledgeItem(prisma: PrismaService, id: string, rawTyp
 }
 
 export async function createKnowledgeItem(prisma: PrismaService, tenantId: string, userId: string, input: CreateKnowledgeItemDto, personalTenantId?: string, enqueueIndex: IndexEnqueuer = enqueueArtifactIndexJob): Promise<KnowledgeItemDto> {
-  const id = randomUUID();
   const type = normalizeType(input.type);
   const scopeType = input.scopeType ?? 'individual';
-  const scopeId = input.scopeId ?? userId;
+  const scopeId = input.scopeId ?? (scopeType === 'org' ? tenantId : userId);
   const effectiveTenantId = resolveWriteTenantId(tenantId, personalTenantId, scopeType);
+  const operationId = requireOperationId(input);
+  const id = `web_${type === 'fact' ? 'fact' : type === 'convention' ? 'conv' : isArtifactType(type) ? 'art' : type}_${createHash('sha256')
+      .update(JSON.stringify([effectiveTenantId, userId, operationId]))
+      .digest('hex').slice(0, 24)}`;
+  if (scopeType === 'org' && scopeId !== effectiveTenantId) {
+    throw new BadRequestException({ code: 'INVALID_SCOPE', message: 'Organization scope ID must match the tenant' });
+  }
+  await assertCanWriteScope(prisma.client, effectiveTenantId, scopeType, scopeId, userId);
 
   if (isArtifactType(type)) {
     const content = input.content ?? '';
-    await createArtifact({
-      id,
-      tenantId: effectiveTenantId,
-      name: input.title,
-      artifactType: type as 'skill' | 'doc' | 'data' | 'template' | 'persona',
-      mimeType: type === 'skill' ? 'text/markdown' : 'text/plain',
-      content,
-      visibility: 'private',
-      scope: { scopeType: scopeType as 'individual' | 'org', scopeId },
-      storedBy: userId,
-      description: content.slice(0, 200) || undefined,
-      index: false,
-    });
-    await enqueueIndex(effectiveTenantId, id);
     if (input.folderId) {
       const folder = await prisma.client.knowledgeFolder.findFirst({
-        where: { id: input.folderId, tenantId: effectiveTenantId },
+        where: { id: input.folderId, tenantId: effectiveTenantId, scopeType, scopeId },
         select: { id: true },
       });
       if (!folder) throw new BadRequestException('Folder not found in this scope');
     }
-    if (input.folderId || input.path) {
-      await prisma.client.artifact.update({
-        where: { tenantId_id: { tenantId: effectiveTenantId, id } },
-        data: {
-          ...(input.folderId ? { folderId: input.folderId } : {}),
-          ...(input.path ? { path: input.path } : {})
-        }
+    const mimeType = type === 'skill' ? 'text/markdown' : 'text/plain';
+    const contentHash = createHash('sha256').update(content).digest('hex');
+    const storageKey = `${effectiveTenantId}/artifacts/${id}/revisions/${randomUUID()}`;
+    const logger = new Logger('createKnowledgeItem');
+    try {
+      await queueArtifactStorageCleanup(effectiveTenantId, storageKey);
+      await putObject(storageKey, content, mimeType);
+      await commitArtifactCreate(await prepareArtifactCreate({
+        tenantId: effectiveTenantId, artifactId: id, name: input.title,
+        description: content.slice(0, 200) || null,
+        artifactType: type as 'skill' | 'doc' | 'data' | 'template' | 'persona',
+        mimeType, storageKey, contentHash, sizeBytes: Buffer.byteLength(content, 'utf-8'),
+        visibility: scopeType === 'org' ? 'org' : 'private',
+        scope: { scopeType: scopeType as 'individual' | 'org', scopeId },
+        parsedMeta: type === 'skill' ? parseSkillFrontmatter(content) : {},
+        storedBy: userId, folderId: input.folderId ?? null, path: input.path ?? null,
+        shouldIndex: true, operationKey: `web:artifact:create:${operationId}`,
+        principal: { kind: 'user', userId },
+      }));
+    } catch (error) {
+      await releaseArtifactStorageCleanup(effectiveTenantId, storageKey).catch((cleanupError: unknown) => {
+        logger.warn(`Could not release artifact cleanup ${storageKey}: ${(cleanupError as Error).message}`);
       });
+      await dispatchArtifactOutbox({ tenantId: effectiveTenantId,
+        enqueueIndex, deleteObject }).catch((cleanupError: unknown) => {
+        logger.warn(`Could not dispatch artifact cleanup ${storageKey}: ${(cleanupError as Error).message}`);
+      });
+      rethrowContinuityError(error);
     }
+    await dispatchArtifactOutbox({ tenantId: effectiveTenantId,
+      enqueueIndex, deleteObject }).catch((error: unknown) => {
+      logger.warn(`Could not dispatch artifact jobs for ${id}: ${(error as Error).message}`);
+    });
     return getKnowledgeItem(prisma, id, type, effectiveTenantId);
   }
 
   switch (type) {
-    case 'fact':
-      await prisma.client.fact.create({
-        data: { id, tenantId: effectiveTenantId, key: input.title, valueJson: (input.metadata ?? {}) as object, storedBy: userId },
-      });
+    case 'fact': {
+      const valueJson = input.metadata ?? {};
+      try {
+        await upsertFactForPrincipal({ id, tenantId: effectiveTenantId, key: input.title,
+          valueJson, storedBy: userId, operationId,
+          scope: { scopeType: scopeType as 'individual' | 'org', scopeId } }, { kind: 'user', userId });
+      } catch (error) {
+        rethrowContinuityError(error);
+      }
       return getKnowledgeItem(prisma, id, 'fact', effectiveTenantId);
+    }
     case 'convention':
-      await prisma.client.convention.create({
-        data: { id, tenantId: effectiveTenantId, scopeType, scopeId, key: input.title, value: input.content ?? '', source: 'web-ui' },
-      });
+      try {
+        const priorEdit = await prisma.client.continuityOperation.findUnique({ where: {
+          tenantId_operationKey: { tenantId: effectiveTenantId,
+            operationKey: `web:convention:update:${operationId}` },
+        } });
+        if (priorEdit) {
+          const result = readCommitReceipt(priorEdit.resultJson);
+          const history = await prisma.client.conventionRevision.findUnique({ where: {
+            tenantId_conventionId_captureSeq: { tenantId: effectiveTenantId,
+              conventionId: priorEdit.targetId, captureSeq: result.revision },
+          } });
+          if (priorEdit.action !== 'convention.update' || priorEdit.targetType !== 'convention'
+            || priorEdit.principalType !== 'user' || priorEdit.principalId !== userId
+            || !history || history.key !== input.title || history.value !== (input.content ?? '')
+            || history.scopeType !== scopeType || history.scopeId !== scopeId) {
+            throw new ContinuityWriteError('IDEMPOTENCY_CONFLICT',
+              'The operation ID belongs to another convention write');
+          }
+          return { id: priorEdit.targetId, type: 'convention', title: history.key,
+            summary: history.value, scope: { type: history.scopeType, id: history.scopeId },
+            tenantOrigin: classifyTenantOrigin(effectiveTenantId, personalTenantId),
+            createdAt: history.updatedAt.toISOString(), updatedAt: history.updatedAt.toISOString(),
+            metadata: { source: history.source, value: history.value } };
+        }
+        await commitConventionWrite(await prepareConventionWrite({
+          kind: 'convention.create', tenantId: effectiveTenantId, conventionId: id,
+          scope: { scopeType: scopeType as 'individual' | 'org', scopeId },
+          key: input.title, value: input.content ?? '',
+          operationKey: `web:convention:create:${operationId}`,
+          principal: { kind: 'user', userId },
+        }));
+      } catch (error) {
+        rethrowContinuityError(error);
+      }
       return getKnowledgeItem(prisma, id, 'convention', effectiveTenantId);
     default:
       throw new BadRequestException(`Cannot create knowledge items of type: ${input.type} via web UI`);
   }
 }
 
+async function webFactRevisionItem(prisma: PrismaService, tenantId: string, id: string,
+  revision: number, personalTenantId: string | undefined,
+  requesterId: string): Promise<KnowledgeItemDto> {
+  const membership = await prisma.client.userTenantMembership.findUnique({
+    where: { userId_tenantId: { userId: requesterId, tenantId } },
+    select: { role: true, user: { select: { status: true } } },
+  });
+  if (!membership || membership.user.status !== 'active') {
+    rethrowContinuityError(new ContinuityWriteError('UNAUTHORIZED_SCOPE',
+      'The user has no active membership'));
+  }
+  const history = await prisma.client.factRevision.findFirst({ where: {
+    tenantId, factId: id, factRevision: revision,
+  }, orderBy: { captureSeq: 'desc' } });
+  if (!history) throw new NotFoundException('Fact history not found');
+  assertScopeAccess(history, requesterId);
+  await assertCanWriteScope(prisma.client, tenantId,
+    history.scopeType, history.scopeId, requesterId);
+  const current = await prisma.client.fact.findUnique({ where: {
+    tenantId_id: { tenantId, id },
+  }, select: { createdAt: true } });
+  return { id, type: 'fact', title: history.key,
+    summary: JSON.stringify(history.valueJson ?? ''),
+    scope: { type: history.scopeType, id: history.scopeId },
+    tenantOrigin: classifyTenantOrigin(tenantId, personalTenantId),
+    createdAt: (current?.createdAt ?? history.capturedAt).toISOString(),
+    updatedAt: history.capturedAt.toISOString(),
+    metadata: { valueJson: history.valueJson,
+      confidence: history.confidence?.toNumber() ?? null,
+      category: history.category, revision },
+  };
+}
+
 export async function updateKnowledgeItem(prisma: PrismaService, id: string, rawType: string, tenantId: string, input: UpdateKnowledgeItemDto, contentCache?: ContentCacheService, personalTenantId?: string, requesterId?: string): Promise<KnowledgeItemDto> {
   const type = normalizeType(rawType);
+  const operationId = requireOperationId(input);
   const tenantIds = resolveTenantIds(tenantId, personalTenantId);
 
   if (isArtifactType(type)) {
     const existing = await prisma.client.artifact.findFirst({ where: { id, tenantId: { in: tenantIds } } });
     if (!existing) throw new NotFoundException('Artifact not found');
-    assertScopeAccess(existing, requesterId);
+    await assertCanMutateItem(prisma, existing, requesterId);
     const ownerTenantId = existing.tenantId;
-
-    const data: Record<string, unknown> = {};
-    if (input.title) data.name = input.title;
-    if (input.content !== undefined) data.description = input.content.slice(0, 200);
-
-    if (input.content !== undefined) {
-      const name = input.title ?? existing.name;
-      const storageKey = existing.storageKey || `${ownerTenantId}/artifacts/${id}/${name}`;
-      const mimeType = existing.artifactType === 'skill' ? 'text/markdown' : 'text/plain';
-      await putObject(storageKey, input.content, mimeType);
-
-      if (contentCache && storageKey) {
-        await contentCache.invalidate(storageKey);
+    if (!requesterId) throw new ForbiddenException('A user is required to edit an artifact');
+    const content = input.content;
+    const storageKey = content === undefined ? undefined
+      : `${ownerTenantId}/artifacts/${id}/revisions/${randomUUID()}`;
+    const mimeType = content === undefined ? undefined
+      : existing.artifactType === 'skill' ? 'text/markdown' : 'text/plain';
+    const logger = new Logger('updateKnowledgeItem');
+    try {
+      if (storageKey && content !== undefined && mimeType) {
+        await queueArtifactStorageCleanup(ownerTenantId, storageKey);
+        await putObject(storageKey, content, mimeType);
       }
-
-      const parsedMeta = existing.artifactType === 'skill' ? parseSkillFrontmatter(input.content) : {};
-      data.storageKey = storageKey;
-      data.mimeType = mimeType;
-      data.sizeBytes = Buffer.byteLength(input.content, 'utf-8');
-      data.parsedMeta = parsedMeta;
-
-      await prisma.client.artifact.updateMany({ where: { id, tenantId: ownerTenantId }, data: { ...data, vectorized: false } });
-      await enqueueArtifactIndexJob(ownerTenantId, id);
-    } else {
-      await prisma.client.artifact.updateMany({ where: { id, tenantId: ownerTenantId }, data });
+      await commitArtifactUpdate(await prepareArtifactUpdate({
+        tenantId: ownerTenantId, artifactId: id,
+        expectedUpdatedAt: existing.updatedAt.toISOString(),
+        expectedStorageKey: existing.storageKey,
+        name: input.title, description: content === undefined ? undefined : content.slice(0, 200),
+        storageKey,
+        contentHash: content === undefined ? undefined
+          : createHash('sha256').update(content).digest('hex'),
+        mimeType, sizeBytes: content === undefined ? undefined : Buffer.byteLength(content, 'utf-8'),
+        parsedMeta: content !== undefined && existing.artifactType === 'skill'
+          ? parseSkillFrontmatter(content) : undefined,
+        operationKey: `web:artifact:update:${operationId}`,
+        principal: { kind: 'user', userId: requesterId },
+      }));
+    } catch (error) {
+      if (storageKey) {
+        await releaseArtifactStorageCleanup(ownerTenantId, storageKey).catch((cleanupError: unknown) => {
+          logger.warn(`Could not release artifact cleanup ${storageKey}: ${(cleanupError as Error).message}`);
+        });
+        await dispatchArtifactOutbox({ tenantId: ownerTenantId,
+          enqueueIndex: enqueueArtifactIndexJob, deleteObject }).catch((cleanupError: unknown) => {
+          logger.warn(`Could not dispatch artifact cleanup ${storageKey}: ${(cleanupError as Error).message}`);
+        });
+      }
+      rethrowContinuityError(error);
     }
+    if (storageKey && contentCache) {
+      await contentCache.invalidate(existing.storageKey).catch((error: unknown) => {
+        logger.warn(`Could not invalidate cached artifact ${id}: ${(error as Error).message}`);
+      });
+    }
+    await dispatchArtifactOutbox({ tenantId: ownerTenantId,
+      enqueueIndex: enqueueArtifactIndexJob, deleteObject }).catch((error: unknown) => {
+      logger.warn(`Could not dispatch artifact jobs for ${id}: ${(error as Error).message}`);
+    });
 
     return getKnowledgeItem(prisma, id, type, tenantId, contentCache, personalTenantId, requesterId);
   }
 
   switch (type) {
     case 'fact': {
+      const operationKey = `web:fact:update:${operationId}`;
+      const receiptIntent = { id, type: 'fact', title: input.title,
+        content: input.content, metadata: input.metadata,
+        expectedRevision: input.expectedRevision, operationId };
+      const receipt = await prisma.client.continuityOperation.findFirst({ where: {
+        tenantId: { in: tenantIds }, operationKey,
+      } });
+      if (receipt) {
+        if (!requesterId) throw new ForbiddenException('A user is required to edit a fact');
+        if (input.expectedRevision === undefined) {
+          throw new BadRequestException({ code: 'EXPECTED_REVISION_REQUIRED',
+            message: 'A fact revision is required' });
+        }
+        if (receipt.principalType !== 'user' || receipt.principalId !== requesterId
+          || receipt.action !== 'fact.update' || receipt.targetType !== 'fact'
+          || receipt.targetId !== id) {
+          throw new ConflictException({ code: 'IDEMPOTENCY_CONFLICT',
+            message: 'The operation key belongs to another write' });
+        }
+        const membership = await prisma.client.userTenantMembership.findUnique({
+          where: { userId_tenantId: { userId: requesterId, tenantId: receipt.tenantId } },
+          select: { user: { select: { status: true } } },
+        });
+        if (!membership || membership.user.status !== 'active') {
+          rethrowContinuityError(new ContinuityWriteError('UNAUTHORIZED_SCOPE',
+            'The user has no active membership'));
+        }
+        let result;
+        try {
+          result = replayCommitReceipt(receipt, hash(receiptIntent),
+            'The operation key belongs to another payload');
+        } catch (error) {
+          rethrowContinuityError(error);
+        }
+        return webFactRevisionItem(prisma, receipt.tenantId, id, result.revision,
+          personalTenantId, requesterId);
+      }
       const existing = await prisma.client.fact.findFirst({ where: { id, tenantId: { in: tenantIds } } });
       if (!existing) throw new NotFoundException('Fact not found');
-      assertScopeAccess(existing, requesterId);
-      const data: Record<string, unknown> = {};
-      if (input.title) data.key = input.title;
-      if (input.metadata) data.valueJson = input.metadata as object;
-      await prisma.client.fact.updateMany({ where: { id, tenantId: existing.tenantId }, data });
-      return getKnowledgeItem(prisma, id, 'fact', tenantId, undefined, personalTenantId, requesterId);
+      await assertCanMutateItem(prisma, existing, requesterId);
+      if (input.expectedRevision === undefined) {
+        throw new BadRequestException({ code: 'EXPECTED_REVISION_REQUIRED',
+          message: 'A fact revision is required' });
+      }
+      if (!requesterId) throw new ForbiddenException('A user is required to edit a fact');
+      const fact: FactInput = {
+        id, tenantId: existing.tenantId, key: input.title ?? existing.key,
+        valueJson: (input.metadata ?? (input.content !== undefined
+          ? { value: input.content } : existing.valueJson)) as Record<string, unknown>,
+        confidence: existing.confidence?.toNumber() ?? undefined,
+        sourceRef: existing.sourceRef ?? undefined, category: existing.category ?? undefined,
+        memoryTier: (existing.memoryTier ?? 'user') as FactInput['memoryTier'],
+        validFrom: existing.validFrom?.toISOString(), validUntil: existing.validUntil?.toISOString(),
+        sessionRef: existing.sessionRef ?? undefined, agentId: existing.agentId ?? undefined,
+        scope: { scopeType: existing.scopeType as 'individual' | 'org', scopeId: existing.scopeId,
+          projectId: existing.projectId ?? undefined },
+      };
+      let result;
+      try {
+        const prepared = await prepare({ kind: 'fact.update', operationKey,
+          principal: { kind: 'user', userId: requesterId }, fact,
+          expectedRevision: input.expectedRevision, receiptIntent });
+        result = await commit(prepared);
+      } catch (error) {
+        rethrowContinuityError(error);
+      }
+      return webFactRevisionItem(prisma, existing.tenantId, id, result.revision,
+        personalTenantId, requesterId);
     }
     case 'convention': {
       const existing = await prisma.client.convention.findFirst({ where: { id, tenantId: { in: tenantIds } } });
-      if (!existing) throw new NotFoundException('Convention not found');
-      assertScopeAccess(existing, requesterId);
-      const data: Record<string, unknown> = {};
-      if (input.title) data.key = input.title;
-      if (input.content !== undefined) data.value = input.content;
-      await prisma.client.convention.updateMany({ where: { id, tenantId: existing.tenantId }, data });
+      if (!requesterId) throw new ForbiddenException('A user is required to edit a convention');
+      const receipt = existing ? null : await prisma.client.continuityOperation.findFirst({ where: {
+        tenantId: { in: tenantIds }, operationKey: `web:convention:update:${operationId}`,
+      }, select: { tenantId: true } });
+      if (!existing && !receipt) throw new NotFoundException('Convention not found');
+      if (existing) await assertCanMutateItem(prisma, existing, requesterId);
+      let result: Awaited<ReturnType<typeof commitConventionWrite>>;
+      try {
+        result = await commitConventionWrite(await prepareConventionWrite({
+          kind: 'convention.update', tenantId: (existing ?? receipt)!.tenantId, conventionId: id,
+          ...(input.title !== undefined ? { key: input.title } : {}),
+          ...(input.content !== undefined ? { value: input.content } : {}),
+          operationKey: `web:convention:update:${operationId}`,
+          principal: { kind: 'user', userId: requesterId },
+        }));
+      } catch (error) {
+        rethrowContinuityError(error);
+      }
+      if (!existing && result.alreadyApplied) {
+        const history = await prisma.client.conventionRevision.findUnique({ where: {
+          tenantId_conventionId_captureSeq: { tenantId: receipt!.tenantId,
+            conventionId: id, captureSeq: result.revision },
+        } });
+        if (!history) throw new NotFoundException('Convention history not found');
+        assertScopeAccess(history, requesterId);
+        return { id, type: 'convention', title: history.key, summary: history.value,
+          scope: { type: history.scopeType, id: history.scopeId },
+          tenantOrigin: classifyTenantOrigin(receipt!.tenantId, personalTenantId),
+          createdAt: history.updatedAt.toISOString(), updatedAt: history.updatedAt.toISOString(),
+          metadata: { source: history.source, value: history.value } };
+      }
       return getKnowledgeItem(prisma, id, 'convention', tenantId, undefined, personalTenantId, requesterId);
     }
     default:
@@ -241,238 +510,658 @@ export async function updateKnowledgeItem(prisma: PrismaService, id: string, raw
   }
 }
 
-export async function archiveKnowledgeItem(prisma: PrismaService, id: string, rawType: string, tenantId: string, personalTenantId?: string, requesterId?: string): Promise<{ ok: true }> {
+export async function updateKnowledgeTaskStatus(
+  prisma: PrismaService,
+  id: string,
+  tenantId: string,
+  input: KnowledgeTaskStatusUpdate,
+  personalTenantId?: string,
+  requesterId?: string,
+): Promise<KnowledgeItemDto> {
+  if (!requesterId) throw new ForbiddenException('A signed-in actor is required to update a task');
+  const existing = await prisma.client.task.findFirst({
+    where: { id, tenantId: { in: resolveTenantIds(tenantId, personalTenantId) } },
+  });
+  if (!existing) throw new NotFoundException('Task not found');
+  await assertCanMutateItem(prisma, existing, requesterId);
+  if (existing.scopeType !== 'individual' && existing.scopeType !== 'org') {
+    throw new BadRequestException('Unsupported task scope');
+  }
+
+  try {
+    await commitRecord(await prepareTaskStatusUpdate({ tenantId: existing.tenantId,
+      taskId: id, status: input.status, expectedRevision: input.expectedRevision,
+      operationId: input.operationId, principal: { kind: 'user', userId: requesterId } }));
+  } catch (error) {
+    rethrowContinuityError(error);
+  }
+  return getKnowledgeItem(prisma, id, 'task', tenantId, undefined, personalTenantId, requesterId);
+}
+
+type KnowledgeRevisionCommand = { expectedRevision?: number; operationId: string;
+  sourceTenantId?: string };
+
+function requireRevisionCommand(input?: KnowledgeRevisionCommand): KnowledgeRevisionCommand & { expectedRevision: number } {
+  if (!input || typeof input.expectedRevision !== 'number'
+    || !Number.isInteger(input.expectedRevision) || input.expectedRevision < 0
+    || typeof input.operationId !== 'string' || !input.operationId) {
+    throw new BadRequestException('An expectedRevision and operationId are required');
+  }
+  return { ...input, expectedRevision: input.expectedRevision };
+}
+
+function requireOperationId(input?: KnowledgeRevisionCommand): string {
+  if (!input || typeof input.operationId !== 'string' || !input.operationId) {
+    throw new BadRequestException('An operationId is required');
+  }
+  return input.operationId;
+}
+
+async function replayWebLifecycleReceipt(
+  prisma: PrismaService, type: string, action: 'archive' | 'restore', id: string,
+  tenantIds: string[], requesterId?: string, command?: KnowledgeRevisionCommand,
+): Promise<boolean> {
+  if (!requesterId || !command?.operationId) return false;
+  const kind = isArtifactType(type) ? 'artifact' : type;
+  const operationKey = `web:${kind}:${action}:${command.operationId}`;
+  const receipt = await prisma.client.continuityOperation.findFirst({ where: {
+    tenantId: { in: tenantIds }, operationKey,
+    principalType: 'user', principalId: requesterId,
+  } });
+  if (!receipt) return false;
+  const membership = await prisma.client.userTenantMembership.findUnique({
+    where: { userId_tenantId: { userId: requesterId, tenantId: receipt.tenantId } },
+    select: { role: true, user: { select: { status: true } } },
+  });
+  if (!membership || membership.user.status !== 'active') {
+    rethrowContinuityError(new ContinuityWriteError('UNAUTHORIZED_SCOPE',
+      'The user has no active membership'));
+  }
+  if (receipt.action !== `${kind}.${action}` || receipt.targetType !== kind
+    || receipt.targetId !== id) {
+    throw new ConflictException({ code: 'IDEMPOTENCY_CONFLICT',
+      message: 'The operation key belongs to another write' });
+  }
+  const eventWhere = { tenantId: receipt.tenantId, resourceType: kind,
+    resourceId: id, createdAt: { lte: receipt.createdAt } };
+  const operationEvent = await prisma.client.eventLog.findFirst({ where: {
+    ...eventWhere, operationKey,
+  }, select: { scopeType: true, scopeId: true } });
+  const current = operationEvent ? null : kind === 'artifact'
+    ? await prisma.client.artifact.findUnique({ where: { tenantId_id: {
+      tenantId: receipt.tenantId, id,
+    } }, select: { scopeType: true, scopeId: true } })
+    : kind === 'fact'
+      ? await prisma.client.fact.findUnique({ where: { tenantId_id: {
+        tenantId: receipt.tenantId, id,
+      } }, select: { scopeType: true, scopeId: true } })
+      : kind === 'decision'
+        ? await prisma.client.decision.findUnique({ where: { tenantId_id: {
+          tenantId: receipt.tenantId, id,
+        } }, select: { scopeType: true, scopeId: true } })
+        : kind === 'task'
+          ? await prisma.client.task.findUnique({ where: { tenantId_id: {
+            tenantId: receipt.tenantId, id,
+          } }, select: { scopeType: true, scopeId: true } })
+          : kind === 'convention'
+            ? await prisma.client.convention.findFirst({ where: { id, tenantId: receipt.tenantId },
+              select: { scopeType: true, scopeId: true } }) : null;
+  const priorEvent = operationEvent || current ? null : await prisma.client.eventLog.findFirst({
+    where: eventWhere, orderBy: { createdAt: 'desc' },
+    select: { scopeType: true, scopeId: true },
+  });
+  const history = operationEvent || current || priorEvent ? null : kind === 'fact'
+    ? await prisma.client.factRevision.findFirst({ where: {
+      tenantId: receipt.tenantId, factId: id,
+    }, orderBy: { captureSeq: 'desc' }, select: { scopeType: true, scopeId: true } })
+    : kind === 'decision'
+      ? await prisma.client.decisionRevision.findFirst({ where: {
+        tenantId: receipt.tenantId, decisionId: id,
+      }, orderBy: { revision: 'desc' }, select: { scopeType: true, scopeId: true } })
+      : kind === 'task'
+        ? await prisma.client.taskRevision.findFirst({ where: {
+          tenantId: receipt.tenantId, taskId: id,
+        }, orderBy: { captureSeq: 'desc' }, select: { scopeType: true, scopeId: true } })
+        : kind === 'convention'
+          ? await prisma.client.conventionRevision.findFirst({ where: {
+            tenantId: receipt.tenantId, conventionId: id,
+          }, orderBy: { captureSeq: 'desc' }, select: { scopeType: true, scopeId: true } }) : null;
+  const scope = operationEvent ?? current ?? priorEvent ?? history;
+  if (!scope) {
+    rethrowContinuityError(new ContinuityWriteError('UNAUTHORIZED_SCOPE',
+      'The operation scope is unavailable'));
+  }
+  if (scope.scopeType === 'individual' && scope.scopeId !== requesterId) {
+    throw new NotFoundException('Knowledge item not found');
+  }
+  if (scope.scopeType === 'org' && membership.role !== 'owner' && membership.role !== 'admin') {
+    throw new ForbiddenException('Only owners and admins can change organization knowledge');
+  }
+  const principal = { kind: 'user' as const, userId: requesterId };
+  const operation = kind === 'artifact'
+    ? { kind: `artifact.${action}`, tenantId: receipt.tenantId, artifactId: id, operationKey }
+    : kind === 'convention'
+      ? { kind: `convention.${action}`, tenantId: receipt.tenantId, conventionId: id,
+        operationKey, principal }
+      : kind === 'fact'
+        ? { kind: `fact.${action}`, tenantId: receipt.tenantId, factId: id,
+          expectedRevision: requireRevisionCommand(command).expectedRevision,
+          operationKey, principal }
+        : { kind: `${kind}.${action}`, tenantId: receipt.tenantId, recordId: id,
+          expectedRevision: requireRevisionCommand(command).expectedRevision,
+          operationKey, principal };
+  const payloadHash = kind === 'artifact'
+    ? hash([operation, 'user', requesterId]) : hash(operation);
+  try {
+    replayCommitReceipt(receipt, payloadHash, 'The operation key belongs to another write');
+  } catch (error) {
+    rethrowContinuityError(error);
+  }
+  return true;
+}
+
+async function writeWebRecordLifecycle(
+  kind: 'decision.archive' | 'decision.restore' | 'task.archive' | 'task.restore',
+  tenantId: string, recordId: string, requesterId?: string, command?: KnowledgeRevisionCommand
+): Promise<void> {
+  const input = requireRevisionCommand(command);
+  if (!requesterId) throw new ForbiddenException('A user is required to change a record');
+  try {
+    await commitRecordLifecycle(await prepareRecordLifecycle({ kind, tenantId, recordId,
+      expectedRevision: input.expectedRevision,
+      operationKey: `web:${kind.replace('.', ':')}:${input.operationId}`,
+      principal: { kind: 'user', userId: requesterId } }));
+  } catch (error) {
+    rethrowContinuityError(error);
+  }
+}
+
+export async function archiveKnowledgeItem(prisma: PrismaService, id: string, rawType: string, tenantId: string, personalTenantId?: string, requesterId?: string, command?: KnowledgeRevisionCommand): Promise<{ ok: true }> {
   const type = normalizeType(rawType);
   const tenantIds = resolveTenantIds(tenantId, personalTenantId);
+  if (await replayWebLifecycleReceipt(prisma, type, 'archive', id,
+    tenantIds, requesterId, command)) return { ok: true };
 
   if (isArtifactType(type)) {
     const a = await prisma.client.artifact.findFirst({ where: { id, tenantId: { in: tenantIds } } });
-    assertScopeAccess(a, requesterId);
-    if (a) await prisma.client.artifact.updateMany({ where: { id, tenantId: a.tenantId }, data: { visibility: 'archived' } });
+    await assertLifecycleItem(prisma, a, requesterId);
+    if (a) {
+      const operationId = requireOperationId(command);
+      if (!requesterId) throw new ForbiddenException('A user is required to archive an artifact');
+      try {
+        await commitArtifactLifecycle(await prepareArtifactLifecycle({
+          kind: 'artifact.archive', tenantId: a.tenantId, artifactId: id,
+          operationKey: `web:artifact:archive:${operationId}`,
+          principal: { kind: 'user', userId: requesterId },
+        }));
+      } catch (error) {
+        rethrowContinuityError(error);
+      }
+    }
   } else if (type === 'fact') {
     const f = await prisma.client.fact.findFirst({ where: { id, tenantId: { in: tenantIds } } });
-    assertScopeAccess(f, requesterId);
-    if (f) await prisma.client.fact.updateMany({ where: { id, tenantId: f.tenantId }, data: { validUntil: new Date() } });
+    await assertLifecycleItem(prisma, f, requesterId);
+    if (f) {
+      const input = requireRevisionCommand(command);
+      if (!requesterId) throw new ForbiddenException('A user is required to archive a fact');
+      try {
+        await commit(await prepare({ kind: 'fact.archive',
+          operationKey: `web:fact:archive:${input.operationId}`,
+          principal: { kind: 'user', userId: requesterId },
+          tenantId: f.tenantId, factId: id, expectedRevision: input.expectedRevision }));
+      } catch (error) {
+        rethrowContinuityError(error);
+      }
+    }
   } else if (type === 'convention') {
     const c = await prisma.client.convention.findFirst({ where: { id, tenantId: { in: tenantIds } } });
-    assertScopeAccess(c, requesterId);
-    if (c) await prisma.client.convention.updateMany({ where: { id, tenantId: c.tenantId }, data: { value: `[ARCHIVED] ${c.value}` } });
+    await assertLifecycleItem(prisma, c, requesterId);
+    if (c) {
+      const operationId = requireOperationId(command);
+      if (!requesterId) throw new ForbiddenException('A user is required to archive a convention');
+      try {
+        await commitConventionLifecycle(await prepareConventionLifecycle({
+          kind: 'convention.archive', operationKey: `web:convention:archive:${operationId}`,
+          tenantId: c.tenantId, conventionId: id, principal: { kind: 'user', userId: requesterId },
+        }));
+      } catch (error) {
+        rethrowContinuityError(error);
+      }
+    }
   } else if (type === 'decision') {
     const d = await prisma.client.decision.findFirst({ where: { id, tenantId: { in: tenantIds } } });
-    assertScopeAccess(d, requesterId);
-    if (d) await prisma.client.decision.updateMany({ where: { id, tenantId: d.tenantId }, data: { status: 'archived', archivedFromStatus: d.status } });
+    await assertLifecycleItem(prisma, d, requesterId);
+    if (d) await writeWebRecordLifecycle('decision.archive', d.tenantId, id, requesterId, command);
   } else if (type === 'task') {
     const t = await prisma.client.task.findFirst({ where: { id, tenantId: { in: tenantIds } } });
-    assertScopeAccess(t, requesterId);
-    if (t) await prisma.client.task.updateMany({ where: { id, tenantId: t.tenantId }, data: { status: 'archived', archivedFromStatus: t.status } });
+    await assertLifecycleItem(prisma, t, requesterId);
+    if (t) await writeWebRecordLifecycle('task.archive', t.tenantId, id, requesterId, command);
+  } else if (type === 'folder') {
+    const folder = await prisma.client.knowledgeFolder.findFirst({ where: {
+      id, tenantId: { in: tenantIds },
+    } });
+    await assertLifecycleItem(prisma, folder, requesterId);
+    throw new BadRequestException('Folders cannot be archived');
   }
   return { ok: true };
 }
 
 const deleteLogger = new Logger('knowledge-mutations.delete');
 
-export async function deleteKnowledgeItem(prisma: PrismaService, id: string, rawType: string, tenantId: string, personalTenantId?: string, requesterId?: string): Promise<{ ok: true }> {
+export async function deleteKnowledgeItem(prisma: PrismaService, id: string, rawType: string, tenantId: string, personalTenantId?: string, requesterId?: string, command?: KnowledgeRevisionCommand): Promise<{ ok: true }> {
   const type = normalizeType(rawType);
   const tenantIds = resolveTenantIds(tenantId, personalTenantId);
 
   if (isArtifactType(type)) {
-    const a = await prisma.client.artifact.findFirst({
-      where: { id, tenantId: { in: tenantIds } },
-      select: { id: true, tenantId: true, storageKey: true, scopeType: true, scopeId: true },
-    });
-    if (!a) return { ok: true };
-    assertScopeAccess(a, requesterId);
-    const { uploadStorageKeys } = await deleteArtifactRows(prisma, [a.id], a.tenantId);
-    await deleteStorageObjects([a.storageKey, ...uploadStorageKeys]);
+    const rows = await prisma.client.artifact.findMany({ where: {
+      id, tenantId: { in: tenantIds }, artifactType: type,
+    } });
+    const operationKey = command?.operationId
+      ? `web:artifact:delete:${command.operationId}` : null;
+    const receipts = operationKey ? await prisma.client.continuityOperation.findMany({ where: {
+      tenantId: { in: tenantIds }, operationKey,
+      principalType: 'user', principalId: requesterId,
+    }, select: { tenantId: true, action: true, targetId: true } }) : [];
+    for (const row of rows) {
+      if (receipts.some((receipt) => receipt.tenantId === row.tenantId
+        && receipt.action === 'artifact.delete' && receipt.targetId === id)) continue;
+      await assertCanMutateItem(prisma, row, requesterId);
+    }
+    const targets = [...new Set([...rows.map((row) => row.tenantId),
+      ...receipts.map((receipt) => receipt.tenantId)])].sort();
+    if (targets.length === 0) throw new NotFoundException('Knowledge item not found');
+    const operationId = requireOperationId(command);
+    if (!requesterId) throw new ForbiddenException('A user is required to delete an artifact');
+    try {
+      const prepared = await Promise.all(targets.map((targetTenantId) => prepareArtifactDelete({
+        tenantId: targetTenantId, artifactId: id,
+        operationKey: `web:artifact:delete:${operationId}`,
+        principal: { kind: 'user', userId: requesterId },
+      })));
+      await prisma.client.$transaction(async (tx) => {
+        for (const item of prepared) await commitArtifactDelete(item, tx);
+      }, { timeout: 30_000, maxWait: 10_000 });
+    } catch (error) {
+      rethrowContinuityError(error);
+    }
+    for (const targetTenantId of targets) {
+      await dispatchArtifactOutbox({ tenantId: targetTenantId,
+        enqueueIndex: enqueueArtifactIndexJob, deleteObject }).catch((error: unknown) => {
+        deleteLogger.warn(`Could not dispatch artifact cleanup for ${id}: ${(error as Error).message}`);
+      });
+    }
     return { ok: true };
   }
 
-  // Scope the delete so it can only match org items or the requester's own individual items.
-  const ownScope = requesterId ? { OR: [{ scopeType: { not: 'individual' } }, { scopeId: requesterId }] } : {};
-  const where = { id, tenantId: { in: tenantIds }, ...ownScope };
   switch (type) {
-    case 'fact':
-      await prisma.client.fact.deleteMany({ where });
+    case 'fact': {
+      const rows = await prisma.client.fact.findMany({ where: { id, tenantId: { in: tenantIds } } });
+      for (const row of rows) await assertCanMutateItem(prisma, row, requesterId);
+      if (!requesterId) throw new ForbiddenException('A user is required to delete a fact');
+      if (rows.length === 0 && !command) throw new NotFoundException('Knowledge item not found');
+      const input = requireRevisionCommand(command);
+      const operationKey = `web:fact:delete:${input.operationId}`;
+      const receipts = await prisma.client.continuityOperation.findMany({ where: {
+        tenantId: { in: tenantIds }, operationKey,
+        principalType: 'user', principalId: requesterId,
+      }, select: { tenantId: true } });
+      const targets = [...new Set([
+        ...rows.map((row) => row.tenantId), ...receipts.map((receipt) => receipt.tenantId),
+      ])].sort();
+      if (targets.length === 0) throw new NotFoundException('Knowledge item not found');
+      try {
+        const prepared = await Promise.all(targets.map((targetTenantId) => prepare({
+          kind: 'fact.delete', tenantId: targetTenantId, factId: id,
+          expectedRevision: input.expectedRevision, operationKey,
+          principal: { kind: 'user', userId: requesterId },
+        })));
+        await prisma.client.$transaction(async (tx) => {
+          for (const item of prepared) {
+            if (!item.observedScope) throw new ConflictException('The deleted fact scope is unavailable');
+            await authorizeWriteScope(tx, item.operation.principal, item.tenantId,
+              item.observedScope);
+          }
+          for (const item of prepared) await commit(item, { tx });
+        }, { timeout: 30_000, maxWait: 10_000 });
+      } catch (error) {
+        rethrowContinuityError(error);
+      }
       return { ok: true };
+    }
     case 'decision':
-      await prisma.client.decision.deleteMany({ where });
-      return { ok: true };
     case 'task':
-      await prisma.client.task.deleteMany({ where });
+      await deleteWebRecord(prisma, type, id, tenantIds, requesterId, command);
       return { ok: true };
     case 'convention':
-      await prisma.client.convention.deleteMany({ where });
+      await deleteWebRecord(prisma, type, id, tenantIds, requesterId, command);
       return { ok: true };
+    case 'folder': {
+      const row = await prisma.client.knowledgeFolder.findFirst({ where: {
+        id, tenantId: { in: tenantIds },
+      } });
+      await assertLifecycleItem(prisma, row, requesterId);
+      throw new BadRequestException('Delete folders through the folder route');
+    }
     default:
       throw new BadRequestException(`Cannot delete knowledge items of type: ${type}`);
   }
 }
 
+async function deleteWebRecord(
+  prisma: PrismaService, type: 'decision' | 'task' | 'convention', id: string,
+  tenantIds: string[], requesterId?: string, command?: KnowledgeRevisionCommand
+): Promise<number> {
+  if (!requesterId) throw new ForbiddenException('A user is required to delete a record');
+  const rows = type === 'decision'
+    ? await prisma.client.decision.findMany({ where: { id, tenantId: { in: tenantIds } } })
+    : type === 'task'
+      ? await prisma.client.task.findMany({ where: { id, tenantId: { in: tenantIds } } })
+      : await prisma.client.convention.findMany({ where: { id, tenantId: { in: tenantIds } } });
+  for (const row of rows) await assertCanMutateItem(prisma, row, requesterId);
+  if (rows.length === 0 && !command) throw new NotFoundException('Knowledge item not found');
+  const operationId = type === 'convention'
+    ? requireOperationId(command) : requireRevisionCommand(command).operationId;
+  const expectedRevision = type === 'convention' ? undefined : command!.expectedRevision;
+  const operationKey = `web:${type}:delete:${operationId}`;
+  const receipts = await prisma.client.continuityOperation.findMany({ where: {
+    tenantId: { in: tenantIds }, operationKey,
+    principalType: 'user', principalId: requesterId,
+  }, select: { tenantId: true } });
+  const targets = [...new Set([
+    ...rows.map((row) => row.tenantId), ...receipts.map((receipt) => receipt.tenantId),
+  ])].sort();
+  if (targets.length === 0) throw new NotFoundException('Knowledge item not found');
+  try {
+    const prepared = await Promise.all(targets.map((targetTenantId) => prepareRecordDelete({
+      kind: type, tenantId: targetTenantId, recordId: id, operationKey,
+      ...(expectedRevision === undefined ? {} : { expectedRevision }),
+      principal: { kind: 'user', userId: requesterId },
+    })));
+    return await prisma.client.$transaction(async (tx) => {
+      for (const item of prepared) {
+        await authorizeWriteScope(tx, item.operation.principal, item.operation.tenantId,
+          item.scope);
+      }
+      let deleted = 0;
+      for (const item of prepared) {
+        const result = await commitRecordDelete(item, tx);
+        if (result.changed && !result.alreadyApplied) deleted += 1;
+      }
+      return deleted;
+    }, { timeout: 30_000, maxWait: 10_000 });
+  } catch (error) {
+    rethrowContinuityError(error);
+  }
+}
+
 export async function bulkDeleteKnowledgeItems(
   prisma: PrismaService,
-  items: Array<{ id: string; type: string }>,
+  items: Array<{ id: string; type: string; expectedRevision?: number; tenantId?: string }>,
   tenantId: string,
   personalTenantId?: string,
   requesterId?: string,
+  command?: { operationId: string },
 ): Promise<{ ok: true; deleted: number }> {
   if (items.length > 500) {
     throw new BadRequestException('Cannot delete more than 500 items in one request');
   }
   const tenantIds = resolveTenantIds(tenantId, personalTenantId);
-  // Only org items or the requester's own individual items may be deleted — a member
-  // must not bulk-delete another member's individual-scoped items.
-  const ownScope = requesterId ? { OR: [{ scopeType: { not: 'individual' } }, { scopeId: requesterId }] } : {};
+  const ownScope = ownDeleteScope(requesterId);
   let deleted = 0;
 
-  const artifactIds = items.filter((i) => isArtifactType(normalizeType(i.type))).map((i) => i.id);
-  if (artifactIds.length > 0) {
-    const rows = await prisma.client.artifact.findMany({
-      where: { id: { in: artifactIds }, tenantId: { in: tenantIds }, ...ownScope },
-      select: { id: true, tenantId: true, storageKey: true },
-    });
-    if (rows.length > 0) {
-      const byTenant = new Map<string, { ids: string[]; keys: string[] }>();
-      for (const r of rows) {
-        const bucket = byTenant.get(r.tenantId) ?? { ids: [], keys: [] };
-        bucket.ids.push(r.id);
-        bucket.keys.push(r.storageKey);
-        byTenant.set(r.tenantId, bucket);
-      }
-      for (const [t, { ids, keys }] of byTenant) {
-        const { uploadStorageKeys } = await deleteArtifactRows(prisma, ids, t);
-        await deleteStorageObjects([...keys, ...uploadStorageKeys]);
-        deleted += ids.length;
+  for (const item of items) {
+    const type = normalizeType(item.type);
+    if (!isArtifactType(type) && !['folder', 'fact', 'decision', 'task', 'convention'].includes(type)) {
+      throw new BadRequestException({ code: 'INVALID_OPERATION', message: 'Unknown knowledge item type' });
+    }
+  }
+
+  if (requesterId) {
+    for (const item of items) {
+      const where = { id: item.id, tenantId: item.tenantId ?? { in: tenantIds }, ...ownScope };
+      const type = normalizeType(item.type);
+      const rows = isArtifactType(type)
+        ? await prisma.client.artifact.findMany({ where, select: { tenantId: true, scopeType: true, scopeId: true } })
+        : type === 'folder'
+          ? await prisma.client.knowledgeFolder.findMany({ where,
+            select: { tenantId: true, scopeType: true, scopeId: true } })
+        : type === 'fact'
+          ? await prisma.client.fact.findMany({ where, select: { tenantId: true, scopeType: true, scopeId: true } })
+          : type === 'decision'
+            ? await prisma.client.decision.findMany({ where, select: { tenantId: true, scopeType: true, scopeId: true } })
+            : type === 'task'
+              ? await prisma.client.task.findMany({ where, select: { tenantId: true, scopeType: true, scopeId: true } })
+              : type === 'convention'
+                ? await prisma.client.convention.findMany({ where, select: { tenantId: true, scopeType: true, scopeId: true } })
+                : [];
+      for (const row of rows) {
+        if (type === 'folder') assertScopeAccess(row, requesterId);
+        else await assertCanMutateItem(prisma, row, requesterId);
       }
     }
   }
 
-  for (const i of items) {
-    const type = normalizeType(i.type);
-    if (isArtifactType(type)) continue;
-    const where = { id: i.id, tenantId: { in: tenantIds }, ...ownScope };
-    let result: { count: number } | null = null;
-    if (type === 'fact') result = await prisma.client.fact.deleteMany({ where });
-    else if (type === 'decision') result = await prisma.client.decision.deleteMany({ where });
-    else if (type === 'task') result = await prisma.client.task.deleteMany({ where });
-    else if (type === 'convention') result = await prisma.client.convention.deleteMany({ where });
-    if (result) deleted += result.count;
+  const bulkItems = items.flatMap((item): BulkDeleteItem[] => {
+    const kind = normalizeType(item.type);
+    const owner = item.tenantId ? { tenantId: item.tenantId } : {};
+    return kind === 'fact' || kind === 'decision' || kind === 'task' || kind === 'convention'
+      ? [{ kind, id: item.id, expectedRevision: item.expectedRevision, ...owner }]
+      : isArtifactType(kind) ? [{ kind: 'artifact', id: item.id, artifactType: kind, ...owner }]
+        : kind === 'folder' ? [{ kind: 'folder', id: item.id, ...owner }] : [];
+  });
+  if (bulkItems.length > 0) {
+    if (!requesterId) throw new ForbiddenException('A user is required to delete knowledge items');
+    const operationId = requireOperationId(command);
+    try {
+      const prepared = await prepareBulkDelete({
+        operationKey: `web:bulk-delete:${operationId}`,
+        principal: { kind: 'user', userId: requesterId }, tenantIds, items: bulkItems,
+      });
+      deleted += (await commitBulkDelete(prepared)).deleted;
+    } catch (error) {
+      rethrowContinuityError(error);
+    }
+    if (bulkItems.some((item) => item.kind === 'artifact' || item.kind === 'folder')) {
+      for (const targetTenantId of tenantIds) {
+        await dispatchArtifactOutbox({ tenantId: targetTenantId,
+          enqueueIndex: enqueueArtifactIndexJob, deleteObject }).catch((error: unknown) => {
+          deleteLogger.warn(`Could not dispatch bulk artifact cleanup: ${(error as Error).message}`);
+        });
+      }
+    }
   }
 
   return { ok: true, deleted };
 }
 
-export async function deleteArtifactRows(
-  prisma: PrismaService,
-  artifactIds: string[],
-  tenantId: string,
-): Promise<{ uploadStorageKeys: string[] }> {
-  if (artifactIds.length === 0) return { uploadStorageKeys: [] };
-  await prisma.client.vectorRecord.deleteMany({
-    where: {
-      tenantId,
-      sourceTable: 'artifacts',
-      OR: artifactIds.map((id) => ({ sourceId: { startsWith: `${id}:chunk:` } })),
-    },
-  });
-  const uploads = await prisma.client.documentUpload.findMany({
-    where: { tenantId, artifactId: { in: artifactIds } },
-    select: { id: true, storageKey: true },
-  });
-  if (uploads.length > 0) {
-    await prisma.client.documentUpload.deleteMany({
-      where: { id: { in: uploads.map((u) => u.id) }, tenantId },
-    });
-  }
-  await prisma.client.artifact.deleteMany({ where: { id: { in: artifactIds }, tenantId } });
-  return {
-    uploadStorageKeys: uploads.map((u) => u.storageKey).filter((k): k is string => typeof k === 'string' && k.length > 0),
-  };
+function ownDeleteScope(requesterId?: string) {
+  return requesterId ? { OR: [{ scopeType: { not: 'individual' } }, { scopeId: requesterId }] } : {};
 }
 
-// Best-effort: failures must not roll back a successful DB delete.
-async function deleteStorageObjects(keys: string[]): Promise<void> {
-  await Promise.all(
-    keys
-      .filter((k) => typeof k === 'string' && k.length > 0)
-      .map((k) =>
-        deleteObject(k).catch((err: unknown) => {
-          deleteLogger.warn(`Failed to delete storage object ${k}: ${(err as Error).message ?? err}`);
-        }),
-      ),
-  );
-}
-
-export async function restoreKnowledgeItem(prisma: PrismaService, id: string, rawType: string, tenantId: string, personalTenantId?: string, requesterId?: string): Promise<{ ok: true }> {
+export async function restoreKnowledgeItem(prisma: PrismaService, id: string, rawType: string, tenantId: string, personalTenantId?: string, requesterId?: string, command?: KnowledgeRevisionCommand): Promise<{ ok: true }> {
   const type = normalizeType(rawType);
   const tenantIds = resolveTenantIds(tenantId, personalTenantId);
+  if (await replayWebLifecycleReceipt(prisma, type, 'restore', id,
+    tenantIds, requesterId, command)) return { ok: true };
 
   if (isArtifactType(type)) {
     const a = await prisma.client.artifact.findFirst({ where: { id, tenantId: { in: tenantIds } } });
-    assertScopeAccess(a, requesterId);
-    if (a) await prisma.client.artifact.updateMany({ where: { id, tenantId: a.tenantId }, data: { visibility: 'active' } });
+    await assertLifecycleItem(prisma, a, requesterId);
+    if (a) {
+      const operationId = requireOperationId(command);
+      if (!requesterId) throw new ForbiddenException('A user is required to restore an artifact');
+      try {
+        await commitArtifactLifecycle(await prepareArtifactLifecycle({
+          kind: 'artifact.restore', tenantId: a.tenantId, artifactId: id,
+          operationKey: `web:artifact:restore:${operationId}`,
+          principal: { kind: 'user', userId: requesterId },
+        }));
+      } catch (error) {
+        rethrowContinuityError(error);
+      }
+    }
   } else if (type === 'fact') {
     const f = await prisma.client.fact.findFirst({ where: { id, tenantId: { in: tenantIds } } });
-    assertScopeAccess(f, requesterId);
-    if (f) await prisma.client.fact.updateMany({ where: { id, tenantId: f.tenantId }, data: { validUntil: null } });
+    await assertLifecycleItem(prisma, f, requesterId);
+    if (f) {
+      const input = requireRevisionCommand(command);
+      if (!requesterId) throw new ForbiddenException('A user is required to restore a fact');
+      try {
+        await commit(await prepare({ kind: 'fact.restore',
+          operationKey: `web:fact:restore:${input.operationId}`,
+          principal: { kind: 'user', userId: requesterId },
+          tenantId: f.tenantId, factId: id, expectedRevision: input.expectedRevision }));
+      } catch (error) {
+        rethrowContinuityError(error);
+      }
+    }
   } else if (type === 'convention') {
     const c = await prisma.client.convention.findFirst({ where: { id, tenantId: { in: tenantIds } } });
-    assertScopeAccess(c, requesterId);
-    if (c) await prisma.client.convention.updateMany({ where: { id, tenantId: c.tenantId }, data: { value: c.value.replace(/^\[ARCHIVED\] /, '') } });
+    await assertLifecycleItem(prisma, c, requesterId);
+    if (c) {
+      const operationId = requireOperationId(command);
+      if (!requesterId) throw new ForbiddenException('A user is required to restore a convention');
+      try {
+        await commitConventionLifecycle(await prepareConventionLifecycle({
+          kind: 'convention.restore', operationKey: `web:convention:restore:${operationId}`,
+          tenantId: c.tenantId, conventionId: id, principal: { kind: 'user', userId: requesterId },
+        }));
+      } catch (error) {
+        rethrowContinuityError(error);
+      }
+    }
   } else if (type === 'decision') {
     const d = await prisma.client.decision.findFirst({ where: { id, tenantId: { in: tenantIds } } });
-    assertScopeAccess(d, requesterId);
-    if (d) await prisma.client.decision.updateMany({ where: { id, tenantId: d.tenantId }, data: { status: d.archivedFromStatus ?? 'open', archivedFromStatus: null } });
+    await assertLifecycleItem(prisma, d, requesterId);
+    if (d) await writeWebRecordLifecycle('decision.restore', d.tenantId, id, requesterId, command);
   } else if (type === 'task') {
     const t = await prisma.client.task.findFirst({ where: { id, tenantId: { in: tenantIds } } });
-    assertScopeAccess(t, requesterId);
-    if (t) await prisma.client.task.updateMany({ where: { id, tenantId: t.tenantId }, data: { status: t.archivedFromStatus ?? 'open', archivedFromStatus: null } });
+    await assertLifecycleItem(prisma, t, requesterId);
+    if (t) await writeWebRecordLifecycle('task.restore', t.tenantId, id, requesterId, command);
+  } else if (type === 'folder') {
+    const folder = await prisma.client.knowledgeFolder.findFirst({ where: {
+      id, tenantId: { in: tenantIds },
+    } });
+    await assertLifecycleItem(prisma, folder, requesterId);
+    throw new BadRequestException('Folders cannot be restored');
   }
   return { ok: true };
 }
 
-export async function duplicateKnowledgeItem(prisma: PrismaService, id: string, rawType: string, tenantId: string, userId: string, personalTenantId?: string): Promise<KnowledgeItemDto> {
+export async function duplicateKnowledgeItem(prisma: PrismaService, id: string, rawType: string, tenantId: string, userId: string, personalTenantId?: string, operationId?: string): Promise<KnowledgeItemDto> {
+  operationId = requireOperationId({ operationId: operationId ?? '' });
   const type = normalizeType(rawType);
   const tenantIds = resolveTenantIds(tenantId, personalTenantId);
-  const newId = randomUUID();
+  let newId = type === 'fact' || type === 'convention'
+    ? duplicateRecordId(type, tenantId, userId, operationId) : duplicateRecordId('artifact', tenantId, userId, operationId);
 
   if (isArtifactType(type)) {
-    const a = await prisma.client.artifact.findFirst({ where: { id, tenantId: { in: tenantIds } } });
-    if (!a) throw new NotFoundException('Item not found');
-    assertScopeAccess(a, userId);
-    // Copy the underlying object to its own key — sharing the source key means
-    // hard-deleting either copy would destroy the other's content.
-    const baseName = a.storageKey.split('/').pop() ?? a.name;
-    const newKey = `${a.tenantId}/artifacts/${newId}/${baseName}`;
-    const { body } = await getObjectBuffer(a.storageKey);
-    await putObject(newKey, body, a.mimeType);
-    await prisma.client.artifact.create({
-      data: {
-        id: newId, tenantId: a.tenantId, artifactType: a.artifactType, name: `${a.name} (copy)`,
-        description: a.description, storageKey: newKey, mimeType: a.mimeType,
-        sizeBytes: a.sizeBytes, chunkCount: a.chunkCount, parsedMeta: a.parsedMeta as object, vectorized: a.vectorized,
-        scopeType: a.scopeType, scopeId: a.scopeId, visibility: 'active', storedBy: userId,
-        folderId: a.folderId,
-      },
-    });
-    try {
-      await enqueueArtifactIndexJob(a.tenantId, newId);
-    } catch (err) {
-      new Logger('duplicateKnowledgeItem').warn(`Failed to enqueue indexing for duplicated artifact ${newId}: ${(err as Error).message}`);
+    const stableOperationId = operationId;
+    const operationKey = `web:artifact:duplicate:${stableOperationId}`;
+    const receipt = await prisma.client.continuityOperation.findFirst({ where: {
+      tenantId: { in: tenantIds }, operationKey, action: 'artifact.duplicate',
+    }, select: { tenantId: true } });
+    const rows = await prisma.client.artifact.findMany({ where: {
+      id, tenantId: { in: tenantIds }, artifactType: type,
+    } });
+    if (!receipt && rows.length !== 1) {
+      if (rows.length > 1) throw new ConflictException('The source tenant is ambiguous');
+      throw new NotFoundException('Item not found');
     }
+    const sourceTenantId = receipt?.tenantId ?? rows[0]!.tenantId;
+    newId = duplicateRecordId('artifact', sourceTenantId, userId, stableOperationId);
+    const principal = { kind: 'user' as const, userId };
+    let prepared;
+    try {
+      prepared = await prepareArtifactDuplicate({ tenantId: sourceTenantId,
+        sourceArtifactId: id, artifactId: newId,
+        artifactType: type as 'skill' | 'doc' | 'data' | 'template' | 'persona',
+        operationKey, principal });
+      if (!prepared.source) {
+        await commitArtifactDuplicate(prepared);
+      } else {
+        const source = prepared.source;
+        await assertCanMutateItem(prisma, source, userId);
+        const { body } = await getObjectBuffer(source.storageKey);
+        const storageKey = `${sourceTenantId}/artifacts/${newId}/revisions/${randomUUID()}`;
+        const parsedMeta = source.parsedMeta && typeof source.parsedMeta === 'object'
+          && !Array.isArray(source.parsedMeta) ? { ...source.parsedMeta } : {};
+        delete parsedMeta.pendingStorageDeletes;
+        delete parsedMeta.continuityArchiveVisibility;
+        const created = await prepareArtifactCreate({ tenantId: sourceTenantId,
+          artifactId: newId, name: `${source.name} (copy)`, description: source.description,
+          artifactType: type as 'skill' | 'doc' | 'data' | 'template' | 'persona',
+          mimeType: source.mimeType, storageKey,
+          contentHash: createHash('sha256').update(body).digest('hex'),
+          sizeBytes: body.length,
+          visibility: source.visibility === 'archived' ? 'private'
+            : source.visibility as 'private' | 'project' | 'org',
+          scope: { scopeType: source.scopeType as 'individual' | 'project' | 'org',
+            scopeId: source.scopeId },
+          parsedMeta, storedBy: userId, folderId: source.folderId,
+          path: source.path, shouldIndex: true,
+          operationKey: `${operationKey}:create`, principal });
+        await queueArtifactStorageCleanup(sourceTenantId, storageKey);
+        try {
+          await putObject(storageKey, body, source.mimeType);
+          const result = await commitArtifactDuplicate(prepared, created);
+          if (result.alreadyApplied) await releaseArtifactStorageCleanup(sourceTenantId, storageKey);
+        } catch (error) {
+          await releaseArtifactStorageCleanup(sourceTenantId, storageKey);
+          throw error;
+        }
+      }
+    } catch (error) {
+      rethrowContinuityError(error);
+    }
+    await dispatchArtifactOutbox({ tenantId: sourceTenantId,
+      enqueueIndex: enqueueArtifactIndexJob, deleteObject }).catch((error: unknown) => {
+      new Logger('duplicateKnowledgeItem').warn(`Could not dispatch artifact jobs for ${newId}: ${(error as Error).message}`);
+    });
   } else if (type === 'fact') {
     const f = await prisma.client.fact.findFirst({ where: { id, tenantId: { in: tenantIds } } });
-    if (!f) throw new NotFoundException('Item not found');
-    assertScopeAccess(f, userId);
-    await prisma.client.fact.create({
-      data: { id: newId, tenantId: f.tenantId, key: `${f.key} (copy)`, valueJson: (f.valueJson ?? {}) as object, storedBy: userId },
-    });
+    const snapshot = f ?? (operationId ? await prisma.client.fact.findFirst({
+      where: { id: newId, tenantId: { in: tenantIds } },
+    }) : null);
+    if (!snapshot) throw new NotFoundException('Item not found');
+    await assertCanMutateItem(prisma, snapshot, userId);
+    try {
+      const prepared = await prepare({ kind: 'fact.duplicate',
+        operationKey: `web:fact:duplicate:${operationId}`,
+        principal: { kind: 'user', userId },
+        sourceFactId: id, sourceExpectedRevision: f?.revision ?? 0,
+        fact: { id: newId, tenantId: snapshot.tenantId,
+          key: f ? `${f.key} (copy)` : snapshot.key,
+          valueJson: (snapshot.valueJson ?? {}) as Record<string, unknown>, storedBy: userId,
+          scope: { scopeType: snapshot.scopeType as 'individual' | 'org', scopeId: snapshot.scopeId,
+            projectId: snapshot.projectId ?? undefined } },
+      });
+      await commit(prepared);
+    } catch (error) {
+      rethrowContinuityError(error);
+    }
   } else if (type === 'convention') {
     const c = await prisma.client.convention.findFirst({ where: { id, tenantId: { in: tenantIds } } });
-    if (!c) throw new NotFoundException('Item not found');
-    assertScopeAccess(c, userId);
-    await prisma.client.convention.create({
-      data: { id: newId, tenantId: c.tenantId, scopeType: c.scopeType, scopeId: c.scopeId, key: `${c.key} (copy)`, value: c.value, source: 'web-ui' },
-    });
+    const candidateIds = operationId ? tenantIds.map((candidateTenantId) =>
+      duplicateRecordId('convention', candidateTenantId, userId, operationId)) : [newId];
+    const snapshot = c ?? (operationId ? await prisma.client.convention.findFirst({
+      where: { id: { in: candidateIds }, tenantId: { in: tenantIds } },
+    }) : null);
+    if (!snapshot) throw new NotFoundException('Item not found');
+    if (operationId) {
+      newId = c
+        ? duplicateRecordId('convention', c.tenantId, userId, operationId) : snapshot.id;
+    }
+    await assertCanMutateItem(prisma, snapshot, userId);
+    try {
+      const prepared = await prepareConventionWrite({ kind: 'convention.duplicate',
+        tenantId: snapshot.tenantId, conventionId: newId, sourceConventionId: id,
+        operationKey: `web:convention:duplicate:${operationId}`,
+        principal: { kind: 'user', userId } });
+      await commitConventionWrite(prepared);
+    } catch (error) {
+      rethrowContinuityError(error);
+    }
   } else {
     throw new BadRequestException(`Cannot duplicate knowledge items of type: ${type} via web UI`);
   }
@@ -480,40 +1169,115 @@ export async function duplicateKnowledgeItem(prisma: PrismaService, id: string, 
   return getKnowledgeItem(prisma, newId, type, tenantId, undefined, personalTenantId);
 }
 
-export async function moveKnowledgeItem(prisma: PrismaService, id: string, rawType: string, tenantId: string, userId: string, targetScope: string, targetScopeId: string, personalTenantId?: string): Promise<{ ok: true }> {
+export async function moveKnowledgeItem(prisma: PrismaService, id: string, rawType: string,
+  tenantId: string, userId: string, targetScope: string, targetScopeId: string,
+  personalTenantId?: string, command?: KnowledgeRevisionCommand): Promise<{ ok: true }> {
   const type = normalizeType(rawType);
   const tenantIds = resolveTenantIds(tenantId, personalTenantId);
   const targetTenantId = resolveWriteTenantId(tenantId, personalTenantId, targetScope);
 
+  if (type === 'fact' || type === 'convention') {
+    const rows = type === 'fact'
+      ? await prisma.client.fact.findMany({ where: { id, tenantId: { in: tenantIds } } })
+      : await prisma.client.convention.findMany({ where: { id, tenantId: { in: tenantIds } } });
+    if (rows.length === 1) await assertCanMutateItem(prisma, rows[0], userId);
+    await assertCanWriteScope(prisma.client, targetTenantId, targetScope, targetScopeId, userId);
+    const operationId = type === 'fact'
+      ? requireRevisionCommand(command).operationId : requireOperationId(command);
+    const operationKey = `web:${type}:transfer:${operationId}`;
+    const receipt = await prisma.client.continuityOperation.findFirst({ where: {
+      tenantId: { in: tenantIds }, operationKey,
+    } });
+    const receiptValue = receipt?.resultJson as { fromTenantId?: string } | undefined;
+    if (receiptValue?.fromTenantId && command?.sourceTenantId
+      && receiptValue.fromTenantId !== command.sourceTenantId) {
+      throw new ConflictException({ code: 'IDEMPOTENCY_CONFLICT',
+        message: 'The operation key belongs to another source tenant' });
+    }
+    const sourceTenantId = receiptValue?.fromTenantId ?? command?.sourceTenantId
+      ?? (rows.length === 1 ? rows[0]!.tenantId : null);
+    if (!sourceTenantId || !tenantIds.includes(sourceTenantId)) {
+      if (rows.length > 1) throw new ConflictException('The source tenant is ambiguous');
+      throw new NotFoundException('Item not found');
+    }
+    const row = rows.find((candidate) => candidate.tenantId === sourceTenantId);
+    if (row) await assertCanMutateItem(prisma, row, userId);
+    try {
+      const prepared = await prepareTransfer({ kind: type, fromTenantId: sourceTenantId,
+        toTenantId: targetTenantId, recordId: id,
+        toScope: { scopeType: targetScope as 'individual' | 'org', scopeId: targetScopeId },
+        expectedRevision: command?.expectedRevision, operationKey,
+        principal: { kind: 'user', userId } });
+      await commitTransfer(prepared);
+    } catch (error) {
+      rethrowContinuityError(error);
+    }
+    return { ok: true };
+  }
+
+  await assertCanWriteScope(prisma.client, targetTenantId, targetScope, targetScopeId, userId);
+
   if (isArtifactType(type)) {
-    const a = await prisma.client.artifact.findFirst({ where: { id, tenantId: { in: tenantIds } } });
-    if (!a) throw new NotFoundException('Item not found');
-    assertScopeAccess(a, userId);
-    await prisma.client.artifact.updateMany({ where: { id, tenantId: a.tenantId }, data: { scopeType: targetScope, scopeId: targetScopeId, tenantId: targetTenantId } });
-    // Re-home the artifact's vector chunks or they stay retrievable by the old tenant.
-    if (targetTenantId !== a.tenantId) {
-      await prisma.client.vectorRecord.updateMany({
-        where: { tenantId: a.tenantId, sourceTable: 'artifacts', sourceId: { startsWith: `${id}:chunk:` } },
-        data: { tenantId: targetTenantId },
-      });
+    const operationId = requireOperationId(command);
+    const operationKey = `web:artifact:transfer:${operationId}`;
+    const receipt = await prisma.client.continuityOperation.findFirst({ where: {
+      tenantId: { in: tenantIds }, operationKey,
+    } });
+    const saved = receipt?.resultJson as { fromTenantId?: string } | undefined;
+    if (saved?.fromTenantId && command?.sourceTenantId
+      && saved.fromTenantId !== command.sourceTenantId) {
+      throw new ConflictException({ code: 'IDEMPOTENCY_CONFLICT',
+        message: 'The operation key belongs to another source tenant' });
     }
-  } else if (type === 'convention') {
-    const c = await prisma.client.convention.findFirst({ where: { id, tenantId: { in: tenantIds } } });
-    if (!c) throw new NotFoundException('Item not found');
-    assertScopeAccess(c, userId);
-    await prisma.client.convention.updateMany({ where: { id, tenantId: c.tenantId }, data: { scopeType: targetScope, scopeId: targetScopeId, tenantId: targetTenantId } });
-  } else if (type === 'fact') {
-    const f = await prisma.client.fact.findFirst({ where: { id, tenantId: { in: tenantIds } } });
-    if (!f) throw new NotFoundException('Item not found');
-    assertScopeAccess(f, userId);
-    const newStoredBy = targetScope === 'individual' ? targetScopeId : userId;
-    await prisma.client.fact.updateMany({ where: { id, tenantId: f.tenantId }, data: { scopeType: targetScope, scopeId: targetScopeId, storedBy: newStoredBy, tenantId: targetTenantId } });
-    if (targetTenantId !== f.tenantId) {
-      await prisma.client.vectorRecord.updateMany({
-        where: { tenantId: f.tenantId, sourceTable: 'facts', sourceId: id },
-        data: { tenantId: targetTenantId },
-      });
+    const rows = await prisma.client.artifact.findMany({ where: {
+      id, tenantId: { in: tenantIds }, artifactType: type,
+    } });
+    const sourceTenantId = saved?.fromTenantId ?? command?.sourceTenantId
+      ?? (rows.length === 1 ? rows[0]!.tenantId : null);
+    if (!sourceTenantId || !tenantIds.includes(sourceTenantId)) {
+      if (rows.length > 1) throw new ConflictException('The source tenant is ambiguous');
+      throw new NotFoundException('Item not found');
     }
+    const source = rows.find((row) => row.tenantId === sourceTenantId);
+    if (source) await assertCanMutateItem(prisma, source, userId);
+    try {
+      const prepared = await prepareArtifactTransfer({ fromTenantId: sourceTenantId,
+        toTenantId: targetTenantId, artifactId: id,
+        toScope: { scopeType: targetScope as 'individual' | 'org', scopeId: targetScopeId },
+        operationKey, principal: { kind: 'user', userId } });
+      if (sourceTenantId === targetTenantId || !prepared.source) {
+        await commitArtifactTransfer(prepared);
+      } else {
+        const artifactStorageKey = `${targetTenantId}/artifacts/${id}/revisions/${randomUUID()}`;
+        const uploadStorageKeys = prepared.uploads.map((upload) => ({ id: upload.id,
+          storageKey: `${targetTenantId}/uploads/${upload.id}/source/${randomUUID()}` }));
+        const stagedKeys = [artifactStorageKey, ...uploadStorageKeys.map((upload) => upload.storageKey)];
+        for (const key of stagedKeys) await queueArtifactStorageCleanup(targetTenantId, key);
+        try {
+          const { body } = await getObjectBuffer(prepared.source.storageKey);
+          await putObject(artifactStorageKey, body, prepared.source.mimeType);
+          for (const upload of prepared.uploads) {
+            const copy = uploadStorageKeys.find((item) => item.id === upload.id)!;
+            const object = await getObjectBuffer(upload.storageKey);
+            await putObject(copy.storageKey, object.body, object.contentType);
+          }
+          const result = await commitArtifactTransfer(prepared,
+            { artifactStorageKey, uploadStorageKeys });
+          if (result.alreadyApplied) {
+            for (const key of stagedKeys) await releaseArtifactStorageCleanup(targetTenantId, key);
+          }
+        } catch (error) {
+          for (const key of stagedKeys) await releaseArtifactStorageCleanup(targetTenantId, key);
+          throw error;
+        }
+      }
+    } catch (error) {
+      rethrowContinuityError(error);
+    }
+    await dispatchArtifactOutbox({ tenantId: sourceTenantId,
+      enqueueIndex: enqueueArtifactIndexJob, deleteObject }).catch((error: unknown) => {
+      new Logger('moveKnowledgeItem').warn(`Could not dispatch artifact jobs for ${id}: ${(error as Error).message}`);
+    });
   } else {
     throw new BadRequestException(`Cannot move knowledge items of type: ${type}`);
   }

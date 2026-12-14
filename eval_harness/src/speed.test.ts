@@ -3,7 +3,7 @@
  * Run: pnpm --filter @one-brain/eval-harness test --reporter=verbose speed.bench
  */
 import { beforeAll, describe, it } from "vitest";
-import { dispatchToolCall } from "@one-brain/mcp-server";
+import { dispatchToolCall } from "./fixture-dispatch.js";
 
 let _jtiSeq = 0;
 const RUNS = 10;

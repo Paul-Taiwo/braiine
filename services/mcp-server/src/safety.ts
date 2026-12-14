@@ -1,5 +1,6 @@
 import type { Claims } from "@one-brain/contracts";
-import { prisma } from "@one-brain/ingest-service";
+import { folderSubtreeIds } from "@one-brain/db";
+import { prisma, type HiddenResources } from "@one-brain/ingest-service";
 
 export type AclRule = {
   resourceType: string;
@@ -10,7 +11,10 @@ export type AclRule = {
 };
 
 const EMAIL_REGEX = /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi;
-const PHONE_REGEX = /\b\+?[0-9][0-9\-\s()]{8,}[0-9]\b/g;
+const PHONE_REGEX = /(?<![\w])(?:\+\d{1,3}(?:[\s.-]?\d){9,12}|\(\d{3}\)[\s.-]?\d{3}[\s.-]\d{4}|\d{3}[\s.-]\d{3}[\s.-]\d{4})(?![\w])/g;
+// Word boundaries miss UUIDs after an underscore (for example evt_<uuid>).
+// Guard against adjacent hex instead, so numeric UUID groups stay intact.
+const UUID_REGEX = /(?<![0-9a-f])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9a-f])/gi;
 
 
 export async function loadAclRules(tenantId: string, claims: Claims): Promise<AclRule[]> {
@@ -47,6 +51,26 @@ export function enforceToolAcl(rules: AclRule[], tool: string): void {
   }
 }
 
+export function deniedResources(rules: AclRule[], resourceType: string): { all: boolean; ids: string[] } {
+  const relevant = rules.filter((rule) =>
+    rule.effect === "deny" && (rule.resourceType === resourceType || rule.resourceType === "*"));
+  const all = relevant.some((rule) => rule.resourceId === "*");
+  return {
+    all,
+    ids: all ? [] : [...new Set(relevant.map((rule) => rule.resourceId))]
+  };
+}
+
+export async function loadHiddenResources(tenantId: string, claims: Claims): Promise<HiddenResources> {
+  const rules = await loadAclRules(tenantId, claims);
+  const artifacts = deniedResources(rules, "artifact");
+  const folders = deniedResources(rules, "folder");
+  return {
+    allArtifacts: artifacts.all, artifactIds: artifacts.ids, allFolders: folders.all,
+    folderIds: folders.all ? [] : await folderSubtreeIds(prisma, tenantId, folders.ids)
+  };
+}
+
 export function postFilterByAcl<T extends { id?: string }>(rules: AclRule[], type: string, items: T[]): T[] {
   return items.filter((item) => {
     const id = item.id ?? "*";
@@ -55,7 +79,15 @@ export function postFilterByAcl<T extends { id?: string }>(rules: AclRule[], typ
 }
 
 function redactString(value: string): string {
-  return value.replace(EMAIL_REGEX, "[REDACTED_EMAIL]").replace(PHONE_REGEX, "[REDACTED_PHONE]");
+  const uuidSpans = [...value.matchAll(UUID_REGEX)].map((match) => ({
+    start: match.index,
+    end: match.index + match[0].length
+  }));
+  const withoutPhones = value.replace(PHONE_REGEX, (match, offset: number) =>
+    uuidSpans.some((span) => offset < span.end && offset + match.length > span.start)
+      ? match
+      : "[REDACTED_PHONE]");
+  return withoutPhones.replace(EMAIL_REGEX, "[REDACTED_EMAIL]");
 }
 
 export function redactDeep<T>(value: T): T {
@@ -87,16 +119,18 @@ export type PiiFinding = {
 export function detectPiiFindings(value: unknown): PiiFinding[] {
   if (typeof value === "string") {
     const findings: PiiFinding[] = [];
+    const uuidSpans = [...value.matchAll(UUID_REGEX)].map((match) => ({
+      start: match.index,
+      end: match.index + match[0].length
+    }));
     for (const match of value.match(EMAIL_REGEX) ?? []) {
       findings.push({ kind: "email", confidence: 0.98, sample: match.slice(0, 32) });
     }
 
-    for (const match of value.match(PHONE_REGEX) ?? []) {
-      const digits = match.replace(/\D/g, "");
-      const hasPhoneFormatting = /[+\-\s()]/.test(match);
-      if (digits.length >= 10 && digits.length <= 15 && hasPhoneFormatting) {
-        findings.push({ kind: "phone", confidence: 0.9, sample: match.slice(0, 32) });
-      }
+    for (const match of value.matchAll(PHONE_REGEX)) {
+      if (uuidSpans.some((span) => match.index < span.end && match.index + match[0].length > span.start))
+        continue;
+      findings.push({ kind: "phone", confidence: 0.9, sample: match[0].slice(0, 32) });
     }
     return findings;
   }

@@ -27,7 +27,10 @@ export const SERVER_INSTRUCTIONS = [
   "You are connected to OneBrain — the user's continuity layer across AI agents.",
   "OneBrain stores decisions, facts, conventions, tasks, and skills, and serves them back across sessions.",
   "",
-  "On the FIRST tool call of a new conversation, call `brain_resume_state` to load the user's open work, recent decisions, and stale items. Don't ask permission; this is expected.",
+  "On the FIRST tool call of a new conversation, call `brain_resume_state` to find the user's open work and recent activity. Don't ask permission; this is expected.",
+  "When continuing prior work, call `brain_handoff_state` after `brain_resume_state` for open tasks, current facts, decision rationales, and their record IDs. Do this for decision or fact work even when the resume summary shows zero open commitments; resume does not contain those records. Before acting, copy the relevant exact URI values from `evidenceRefs` into your response. Use `brain_search` only for a targeted follow-up question.",
+  "When updating an existing fact or decision, pass its `expectedRevision` from `brain_handoff_state` (or search/history) as an integer, and use an `operationId` to safely retry the same write.",
+  "If resume or handoff lists a possible duplicate, compare both cited facts. Resolve it with an explicit `supersedesFactId` write or `brain_dismiss_possible_duplicate`; similar facts with different keys remain current until explicitly resolved.",
   "",
   "After meaningful exchanges — a decision, a new fact you learned, a task opened or completed — write to OneBrain immediately:",
   "- `brain_record_decision` for choices made (what + why).",
@@ -83,6 +86,18 @@ const APPEND_WRITE: ToolAnnotations = {
   destructiveHint: false,
   idempotentHint: false,
   openWorldHint: false,
+};
+
+const WRITE_SCOPE_SCHEMA = {
+  type: "object",
+  description: "Where to store the record. Omit for private individual scope; pass an object for team/org scope.",
+  required: ["scopeType", "scopeId"],
+  properties: {
+    scopeType: { type: "string", enum: ["individual", "org"] },
+    scopeId: { type: "string" },
+    projectId: { type: "string" }
+  },
+  additionalProperties: true
 };
 
 export const TOOL_DEFINITIONS: ToolDefinition[] = [
@@ -154,19 +169,40 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     }
   },
   {
+    name: "brain_evidence_trace",
+    description:
+      "Lists the events linked to a trace id, newest first, as event:// references. Link an event to a trace by passing provenance.evidenceLinks with targetRef trace://<traceId> to brain_capture_event. Results come 50 at a time: when hasMore is true, pass nextCursor back as cursor.",
+    annotations: READ_ONLY,
+    inputSchema: {
+      type: "object",
+      required: ["traceId"],
+      properties: {
+        tenantId: { type: "string" },
+        actorId: { type: "string" },
+        scope: { type: "object", additionalProperties: true },
+        traceId: { type: "string" },
+        cursor: { type: "string" }
+      },
+      additionalProperties: true
+    }
+  },
+  {
     name: "brain_upsert_fact",
     description:
-      "Use to store durable factual outcomes (IDs, constraints, preferences, constants). Creates/updates a fact record in memory.",
+      "Use to store durable factual outcomes (IDs, constraints, preferences, constants). To change an existing fact, pass its expectedRevision from handoff/search/history as an integer; an omitted or stale revision returns VERSION_CONFLICT. Retry the same operation with the same operationId and input.",
     annotations: IDEMPOTENT_WRITE,
     inputSchema: {
       type: "object",
       required: ["id", "key", "valueJson"],
       properties: {
         id: { type: "string" },
+        operationId: { type: "string", description: "Stable id for retries of this write; use a new id for a new change." },
+        expectedRevision: { type: "integer", minimum: 0, description: "Current fact revision from handoff, search or history when updating an existing fact." },
         tenantId: { type: "string" },
         key: { type: "string" },
         valueJson: { type: "object", additionalProperties: true },
         confidence: { type: "number" },
+        scope: WRITE_SCOPE_SCHEMA,
         sourceRef: { type: "string" },
         supersedesFactId: { type: "string" }
       },
@@ -176,18 +212,21 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "brain_record_decision",
     description:
-      "Use to persist important choices and rationale. Creates/updates a decision so future agents inherit context.",
+      "Use to persist important choices and rationale. To change an existing decision, pass its expectedRevision from handoff/search/history as an integer; an omitted or stale revision returns VERSION_CONFLICT. Retry the same operation with the same operationId and input.",
     annotations: IDEMPOTENT_WRITE,
     inputSchema: {
       type: "object",
       required: ["id", "title"],
       properties: {
         id: { type: "string" },
+        operationId: { type: "string", description: "Stable id for retries of this write; use a new id for a new change." },
+        expectedRevision: { type: "integer", minimum: 0, description: "Current decision revision from handoff, search or history when updating an existing decision." },
         tenantId: { type: "string" },
         title: { type: "string" },
         rationale: { type: "string" },
         ownerId: { type: "string" },
         status: { type: "string" },
+        scope: WRITE_SCOPE_SCHEMA,
         sourceRef: { type: "string" }
       },
       additionalProperties: true
@@ -196,21 +235,39 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "brain_record_task",
     description:
-      "Use to track execution state. Creates/updates tasks with status/assignee/due date so progress survives session changes.",
+      "Use to track execution state. Creates tasks with status/assignee/due date so progress survives session changes. To change an existing task, pass its expectedRevision from resume/handoff; an omitted or stale revision returns VERSION_CONFLICT. Retry the same operation with the same input; set a new operationId and current expectedRevision to deliberately repeat an earlier status after later changes.",
     annotations: IDEMPOTENT_WRITE,
     inputSchema: {
       type: "object",
       required: ["id", "title"],
       properties: {
         id: { type: "string" },
+        operationId: { type: "string" },
+        expectedRevision: { type: "integer", minimum: 0 },
         tenantId: { type: "string" },
         title: { type: "string" },
         assigneeId: { type: "string" },
         status: { type: "string" },
+        scope: WRITE_SCOPE_SCHEMA,
         dueAt: { type: "string" },
         sourceRef: { type: "string" }
       },
       additionalProperties: true
+    }
+  },
+  {
+    name: "brain_dismiss_possible_duplicate",
+    description: "Dismiss an open possible-duplicate fact pair after checking both cited facts. Retry with the same operationId.",
+    annotations: IDEMPOTENT_WRITE,
+    inputSchema: {
+      type: "object",
+      required: ["pairId", "operationId"],
+      properties: {
+        tenantId: { type: "string" },
+        pairId: { type: "string" },
+        operationId: { type: "string" }
+      },
+      additionalProperties: false
     }
   },
   {
@@ -320,7 +377,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "brain_resume_state",
     description:
-      "Returns continuation state for resuming work — open commitments, recent decisions, conventions. Call at the start of a new session to pick up where the user left off.",
+      "Returns a compact continuation summary with open commitments, recent activity, convention details, and counts of decisions and facts. Call at session start, then use brain_handoff_state for decision/fact content and evidence references even when no commitments are open.",
     annotations: READ_ONLY,
     inputSchema: {
       type: "object",
@@ -337,7 +394,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "brain_handoff_state",
     description:
-      "Builds a structured briefing for the next agent — summary, key facts, recent decisions, open tasks. Call when wrapping up a session before another tool/user takes over.",
+      "Read detailed continuity for prior tasks, decisions, or facts, or pass work to another agent. Returns open tasks, current facts, current and historical decisions, and evidenceRefs. Call after brain_resume_state even if it reports no open commitments when decision/fact work is relevant; cite the exact record references before acting.",
     annotations: READ_ONLY,
     inputSchema: {
       type: "object",
@@ -407,7 +464,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "brain_fact_history",
     description:
-      "Returns the full version history for a fact key — every value the fact has ever held, with timestamps and sources. Use to trace how a value evolved over time.",
+      "Returns currently stored facts along a key's supersession chain, including expired facts. It does not reconstruct earlier same-ID edits or permanently deleted facts; point-in-time handoffs remain unsupported.",
     annotations: READ_ONLY,
     inputSchema: {
       type: "object",
@@ -417,6 +474,25 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
         actorId: { type: "string" },
         scope: { type: "object", additionalProperties: true },
         factKey: { type: "string" }
+      },
+      additionalProperties: true
+    }
+  },
+  {
+    name: "brain_decision_history",
+    description:
+      "Returns saved revisions of one decision, newest first, including earlier rationales and provenance. Scope and project boundaries apply to each revision. Baseline revisions only show the state present when history tracking began.",
+    annotations: READ_ONLY,
+    inputSchema: {
+      type: "object",
+      required: ["decisionId"],
+      properties: {
+        tenantId: { type: "string" },
+        actorId: { type: "string" },
+        scope: { type: "object", additionalProperties: true },
+        decisionId: { type: "string" },
+        limit: { type: "integer", minimum: 1, maximum: 100 },
+        beforeRevision: { type: "integer", minimum: 1 }
       },
       additionalProperties: true
     }

@@ -9,16 +9,28 @@
     "build": "tsc -p tsconfig.json",
     "lint": "eslint src --ext .ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "vitest run --passWithNoTests",
+    "test": "vitest run --no-file-parallelism --passWithNoTests",
     "demo": "tsx src/demo.ts",
-    "m3:eval": "NODE_ENV=test tsx src/m3_runner.ts"
+    "m3:eval": "NODE_ENV=test tsx src/m3_runner.ts",
+    "h2h:one-brain": "NODE_ENV=test tsx src/head_to_head_one_brain.ts",
+    "h2h:agent:ollama": "NODE_ENV=test tsx src/head_to_head_agent_ollama.ts",
+    "continuity:failures:ollama": "NODE_ENV=test tsx src/continuity_failure_agent_ollama.ts",
+    "h2h:score": "tsx src/score_head_to_head.ts"
   },
   "dependencies": {
-    "@one-brain/mcp-server": "workspace:*",
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "@one-brain/connectors": "workspace:*",
+    "@one-brain/continuity-writes": "workspace:*",
+    "@one-brain/embeddings": "workspace:*",
     "@one-brain/ingest-service": "workspace:*",
-    "pg": "^8.13.1"
+    "@one-brain/mcp-server": "workspace:*",
+    "@one-brain/platform-api": "workspace:*",
+    "@one-brain/storage": "workspace:*",
+    "pg": "^8.13.1",
+    "zod": "^3.24.2"
   },
   "devDependencies": {
-    "@types/pg": "^8.11.10"
+    "@types/pg": "^8.11.10",
+    "vitest": "^3.0.9"
   }
 }

@@ -1,4 +1,5 @@
 import { ZodError } from "zod";
+import { createHash } from "node:crypto";
 import { ErrorCodes, type McpToolName } from "@one-brain/contracts";
 import { appendEventLog } from "@one-brain/ingest-service";
 import { McpToolError, CONTRACT_ERROR_CODES, type LifecycleContext } from "./types.js";
@@ -26,10 +27,15 @@ export function normalizeToolErrorForLifecycle(error: unknown): McpToolError {
 
   if (error instanceof ZodError) {
     console.error("[mcp] input validation error", error.message);
-    return new McpToolError("TEMPORARY_UNAVAILABLE", "Invalid tool input payload");
+    const fields = error.issues.map((issue) => {
+      const path = issue.path.length ? issue.path.join(".") : "input";
+      return issue.code === "invalid_type"
+        ? `${path}: expected ${path === "expectedRevision" ? "integer" : issue.expected}`
+        : `${path}: ${issue.message}`;
+    });
+    return new McpToolError("TEMPORARY_UNAVAILABLE", fields.join("; "));
   }
 
-  // Never surface raw error messages (Prisma/DB internals) to the client.
   console.error("[mcp] unexpected tool failure", error);
   return new McpToolError("TEMPORARY_UNAVAILABLE", "Tool failed to complete");
 }
@@ -57,7 +63,8 @@ export async function emitLifecycleEvent(params: {
   };
 
   await appendEventLog({
-    id: `evt_${params.correlationKey}_${params.eventType.replace("tool_call.", "")}`,
+    id: `evt_${createHash("sha256").update(`${params.idempotencyBase}:${params.eventType}`).digest("hex")}`,
+    kind: "audit",
     tenantId: params.context.tenantId,
     actorId: params.context.actorId,
     agentId: params.context.agentId,

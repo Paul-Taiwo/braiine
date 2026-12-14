@@ -1,10 +1,14 @@
-import { Injectable, BadRequestException, ServiceUnavailableException, Logger } from '@nestjs/common';
-import { randomUUID } from 'node:crypto';
+import { Injectable, BadRequestException,
+  ServiceUnavailableException, Logger } from '@nestjs/common';
+import { createHash, randomUUID } from 'node:crypto';
 import { enqueueArtifactIndexJob } from '../index-enqueuer.js';
-import { createArtifact, mimeTypeFromExtension } from '@one-brain/ingest-service';
-import { deleteObject } from '@one-brain/storage';
+import { mimeTypeFromExtension, parseSkillFrontmatter } from '@one-brain/ingest-service';
+import { commitSkillImport, ContinuityWriteError, dispatchArtifactOutbox,
+  prepareSkillImport, queueArtifactStorageCleanup,
+  releaseArtifactStorageCleanup } from '@one-brain/continuity-writes';
+import { deleteObject, putObject } from '@one-brain/storage';
 import { PrismaService } from '../../../infra/prisma/prisma.service.js';
-import { deleteArtifactRows } from '../knowledge-mutations.js';
+import { throwContinuityHttpError } from '../continuity-http-error.js';
 
 const GITHUB_TOKEN_ENV = 'GITHUB_IMPORT_TOKEN';
 const MAX_FILES_PER_SKILL = 200;
@@ -94,6 +98,13 @@ function extensionOf(name: string): string {
   return idx === -1 ? '' : name.slice(idx).toLowerCase();
 }
 
+function importId(prefix: string, tenantId: string, userId: string,
+  operationId: string, path: string): string {
+  return `${prefix}_${createHash('sha256').update(JSON.stringify([
+    tenantId, userId, operationId, path,
+  ])).digest('hex').slice(0, 32)}`;
+}
+
 @Injectable()
 export class SkillImportService {
   private readonly logger = new Logger(SkillImportService.name);
@@ -180,9 +191,23 @@ export class SkillImportService {
   async importSkill(
     tenantId: string,
     userId: string,
-    input: { sourceUrl: string; scopeType?: string; scopeId?: string; name?: string; description?: string },
+    input: { sourceUrl: string; scopeType?: string; scopeId?: string;
+      name?: string; description?: string; operationId?: string },
     personalTenantId?: string,
   ): Promise<{ folderId: string; fileCount: number; sourceCommitSha: string | null }> {
+    if (!input.operationId || input.operationId.length > 220) {
+      throw new BadRequestException('A bounded operation ID is required');
+    }
+    const scopeType = input.scopeType ?? 'individual';
+    if (!['individual', 'org', 'project'].includes(scopeType)) {
+      throw new BadRequestException('Invalid import scope');
+    }
+    if (scopeType === 'project' && !input.scopeId) {
+      throw new BadRequestException('A project scope ID is required');
+    }
+    const effectiveTenantId = (scopeType === 'individual' && personalTenantId)
+      ? personalTenantId : tenantId;
+    const scopeId = input.scopeId ?? (scopeType === 'org' ? effectiveTenantId : userId);
     const loc = parseGitHubUrl(input.sourceUrl);
     const sourceCommitSha = await this.resolveCommitSha(loc);
     const tree = await this.listTree(loc, sourceCommitSha ?? loc.ref);
@@ -209,117 +234,88 @@ export class SkillImportService {
       );
     }
 
-    const scopeType = input.scopeType ?? 'individual';
-    const effectiveTenantId = (scopeType === 'individual' && personalTenantId) ? personalTenantId : tenantId;
-    const scopeId = input.scopeId ?? userId;
     const skillRootName = input.name ?? (lastSegment(loc.path) || loc.repo);
-
-    const rootFolderId = `folder_${randomUUID()}`;
-    await this.prisma.client.knowledgeFolder.create({
-      data: {
-        id: rootFolderId,
-        tenantId: effectiveTenantId,
-        name: skillRootName,
-        description: input.description ?? null,
-        folderKind: 'skills',
-        scopeType,
-        scopeId,
-        createdBy: userId,
-        sourceUrl: input.sourceUrl,
-        sourceCommitSha,
-        importedAt: new Date(),
-      },
-    });
-
-    const createdArtifactIds: string[] = [];
-    try {
-      const folderIdByPath = new Map<string, string>([['', rootFolderId]]);
-      const dirSet = new Set<string>();
-      for (const b of blobs) {
-        let cur = parentPath(b.relativePath);
-        while (cur && !dirSet.has(cur)) {
-          dirSet.add(cur);
-          cur = parentPath(cur);
-        }
+    const rootFolderId = importId('folder', effectiveTenantId, userId,
+      input.operationId, '');
+    const folderIdByPath = new Map<string, string>([['', rootFolderId]]);
+    const dirSet = new Set<string>();
+    for (const blob of blobs) {
+      let path = parentPath(blob.relativePath);
+      while (path && !dirSet.has(path)) {
+        dirSet.add(path);
+        path = parentPath(path);
       }
-      const sortedDirs = [...dirSet].sort((a, b) => {
-        const dd = a.split('/').length - b.split('/').length;
-        return dd !== 0 ? dd : a.localeCompare(b);
-      });
-
-      for (const dir of sortedDirs) {
-        const parent = folderIdByPath.get(parentPath(dir));
-        if (!parent) {
-          throw new Error(`Parent folder not found for ${dir}`);
-        }
-        const id = `folder_${randomUUID()}`;
-        await this.prisma.client.knowledgeFolder.create({
-          data: {
-            id,
-            tenantId: effectiveTenantId,
-            name: lastSegment(dir),
-            description: null,
-            folderKind: 'skills',
-            scopeType,
-            scopeId,
-            createdBy: userId,
-            parentId: parent,
-          },
-        });
-        folderIdByPath.set(dir, id);
-      }
-
-      let fileCount = 0;
-      for (const b of blobs) {
-        const dir = parentPath(b.relativePath);
-        const folderId = folderIdByPath.get(dir)!;
-        const name = lastSegment(b.relativePath);
-        const content = await this.fetchBlob(loc.owner, loc.repo, b.sha);
-        const mime = mimeTypeFromExtension(name) ?? 'text/plain';
-        const id = `art_${randomUUID()}`;
-
-        await createArtifact({
-          id,
-          tenantId: effectiveTenantId,
-          name,
-          artifactType: 'skill',
-          mimeType: mime,
-          content,
-          visibility: scopeType === 'org' ? 'org' : 'private',
-          scope: { scopeType: scopeType as 'individual' | 'org', scopeId },
-          storedBy: userId,
-          folderId,
-          description: name === 'SKILL.md' ? content.slice(0, 200) : undefined,
-          index: false,
-        });
-        await enqueueArtifactIndexJob(effectiveTenantId, id);
-        createdArtifactIds.push(id);
-        fileCount += 1;
-      }
-
-      if (fileCount === 0) {
-        await this.prisma.client.knowledgeFolder.delete({ where: { id: rootFolderId } });
-        throw new BadRequestException('No supported files found at the URL');
-      }
-
-      return { folderId: rootFolderId, fileCount, sourceCommitSha };
-    } catch (err) {
-      if (err instanceof BadRequestException) throw err;
-      // A partial import (e.g. a GitHub blob fetch failed mid-way) must not leave a
-      // half-built skill tree behind. Roll back artifacts, then the folder subtree.
-      try {
-        const rows = await this.prisma.client.artifact.findMany({ where: { id: { in: createdArtifactIds } }, select: { storageKey: true } });
-        const { uploadStorageKeys } = await deleteArtifactRows(this.prisma, createdArtifactIds, effectiveTenantId);
-        await Promise.all(
-          [...rows.map((r) => r.storageKey), ...uploadStorageKeys]
-            .filter((k): k is string => typeof k === 'string' && k.length > 0)
-            .map((k) => deleteObject(k).catch(() => {})),
-        );
-        await this.prisma.client.knowledgeFolder.delete({ where: { id: rootFolderId } });
-      } catch (cleanupErr) {
-        this.logger.error(`Import rollback failed for folder ${rootFolderId}: ${(cleanupErr as Error).message}`);
-      }
-      throw new ServiceUnavailableException('Skill import failed and was rolled back');
     }
+    const sortedDirs = [...dirSet].sort((left, right) => {
+      const depth = left.split('/').length - right.split('/').length;
+      return depth !== 0 ? depth : left.localeCompare(right);
+    });
+    const folders = [{ id: rootFolderId, name: skillRootName,
+      description: input.description ?? null, parentId: null as string | null }];
+    for (const dir of sortedDirs) {
+      const parentId = folderIdByPath.get(parentPath(dir));
+      if (!parentId) throw new BadRequestException('The imported folder tree is invalid');
+      const id = importId('folder', effectiveTenantId, userId,
+        input.operationId, dir);
+      folders.push({ id, name: lastSegment(dir), description: null, parentId });
+      folderIdByPath.set(dir, id);
+    }
+    const fetched = [];
+    for (const blob of blobs) {
+      const name = lastSegment(blob.relativePath);
+      const content = await this.fetchBlob(loc.owner, loc.repo, blob.sha);
+      const folderId = folderIdByPath.get(parentPath(blob.relativePath));
+      if (!folderId) throw new BadRequestException('The imported folder tree is invalid');
+      const id = importId('art', effectiveTenantId, userId,
+        input.operationId, blob.relativePath);
+      const parsedMeta = JSON.parse(JSON.stringify(parseSkillFrontmatter(content))) as Record<string, unknown>;
+      fetched.push({ id, name, content, folderId,
+        description: name === 'SKILL.md' ? content.slice(0, 200)
+          : typeof parsedMeta.description === 'string' ? parsedMeta.description : null,
+        mimeType: mimeTypeFromExtension(name) ?? 'text/plain',
+        contentHash: createHash('sha256').update(content).digest('hex'),
+        sizeBytes: Buffer.byteLength(content, 'utf-8'), parsedMeta });
+    }
+    const staged = fetched.map((file) => ({ ...file,
+      storageKey: `${effectiveTenantId}/artifacts/${file.id}/revisions/${randomUUID()}`,
+      shouldIndex: file.mimeType.startsWith('text/') }));
+    const stagedKeys: string[] = [];
+    let result: { folderId: string; fileCount: number; sourceCommitSha: string | null };
+    try {
+      for (const file of staged) {
+        await queueArtifactStorageCleanup(effectiveTenantId, file.storageKey);
+        stagedKeys.push(file.storageKey);
+        await putObject(file.storageKey, file.content, file.mimeType);
+      }
+      const prepared = prepareSkillImport({ tenantId: effectiveTenantId, rootFolderId,
+        sourceUrl: input.sourceUrl, sourceCommitSha,
+        scope: { scopeType: scopeType as 'individual' | 'org' | 'project', scopeId },
+        folders, artifacts: staged.map((file) => ({ id: file.id, name: file.name,
+          description: file.description, folderId: file.folderId,
+          mimeType: file.mimeType, storageKey: file.storageKey,
+          contentHash: file.contentHash, sizeBytes: file.sizeBytes,
+          parsedMeta: file.parsedMeta, shouldIndex: file.shouldIndex })),
+        operationKey: `web:skill-import:${input.operationId}`,
+        principal: { kind: 'user', userId } });
+      result = await commitSkillImport(prepared);
+    } catch (error) {
+      await Promise.all(stagedKeys.map((key) =>
+        releaseArtifactStorageCleanup(effectiveTenantId, key)));
+      await dispatchArtifactOutbox({ tenantId: effectiveTenantId,
+        enqueueIndex: enqueueArtifactIndexJob, deleteObject }).catch((cleanupError: unknown) => {
+        this.logger.warn(`Could not dispatch import cleanup: ${(cleanupError as Error).message}`);
+      });
+      if (error instanceof ContinuityWriteError) {
+        throwContinuityHttpError(error);
+      }
+      if (error instanceof BadRequestException) throw error;
+      throw new ServiceUnavailableException('Skill import failed before commit');
+    }
+    await dispatchArtifactOutbox({ tenantId: effectiveTenantId,
+      enqueueIndex: enqueueArtifactIndexJob, deleteObject }).catch((error: unknown) => {
+      this.logger.warn(`Could not dispatch import work: ${(error as Error).message}`);
+    });
+    return { folderId: result.folderId, fileCount: result.fileCount,
+      sourceCommitSha: result.sourceCommitSha };
   }
 }

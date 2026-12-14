@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { runContinuationBenchmarks } from "./continuation_runner.js";
-import { dispatchToolCall } from "@one-brain/mcp-server";
+import { dispatchToolCall } from "./fixture-dispatch.js";
 import { prisma, ensureTenant } from "@one-brain/ingest-service";
 import { createHash } from "node:crypto";
 
@@ -11,7 +11,7 @@ function nowClaims(tenantId: string, actorId: string) {
     sub: actorId,
     tenant_id: tenantId,
     personal_tenant_id: tenantId,
-    roles: ["member"] as string[],
+    roles: ["owner"] as string[],
     scopes: ["brain.read", "brain.write"] as string[],
     exp: now + 3600,
     iat: now,
@@ -28,10 +28,17 @@ describe("continuation benchmarks", () => {
     const summary = await runContinuationBenchmarks();
 
     expect(summary.totalScenarios).toBeGreaterThanOrEqual(3);
-    expect(summary.switchClientPassRate).toBeGreaterThanOrEqual(0.66);
-    expect(summary.resumeCompleteness).toBeGreaterThanOrEqual(0.66);
-    expect(summary.missingContextIncidents).toBeGreaterThanOrEqual(0);
-  });
+    expect(summary.switchClientPassRate, JSON.stringify(summary, null, 2)).toBe(1);
+    expect(summary.resumeCompleteness).toBe(1);
+    expect(summary.taskRecoveryRate).toBe(1);
+    expect(summary.decisionRecoveryRate).toBe(1);
+    expect(summary.currentFactRecoveryRate).toBe(1);
+    expect(summary.nextStepRecoveryRate).toBe(1);
+    expect(summary.evidenceCoverage).toBe(1);
+    expect(summary.staleFactLeakRate).toBe(0);
+    expect(summary.privateFactLeakRate).toBe(0);
+    expect(summary.missingContextIncidents).toBe(0);
+  }, 30_000);
 });
 
 describe("convention propagation", () => {
@@ -49,11 +56,12 @@ describe("convention propagation", () => {
       .slice(0, 16)}`;
     await prisma.convention.upsert({
       where: {
-        tenantId_scopeType_scopeId_key: {
+        tenantId_scopeType_scopeId_key_source: {
           tenantId,
           scopeType: scope.scopeType,
           scopeId: scope.scopeId,
-          key: "naming.variables"
+          key: "naming.variables",
+          source: "ingest://text"
         }
       },
       create: {
@@ -92,7 +100,7 @@ describe("convention propagation", () => {
 describe("handoff completeness", () => {
   it("handoff_state returns seeded facts and decisions", async () => {
     const tenantId = `tenant-handoff-${Date.now()}`;
-    const scope = { scopeType: "org" as const, scopeId: `team-handoff-${Date.now()}` };
+    const scope = { scopeType: "org" as const, scopeId: tenantId };
     const projectId = `proj-handoff-${Date.now()}`;
     const scopeWithProject = { ...scope, projectId };
     const claims = nowClaims(tenantId, "actor-handoff");

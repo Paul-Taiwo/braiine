@@ -11,11 +11,11 @@
   },
   "scripts": {
     "build": "pnpm -r build",
-    "lint": "pnpm -r lint",
+    "lint": "pnpm -r lint && eslint scripts eslint.config.js --ext .js,.mjs,.ts",
     "pretypecheck": "pnpm db:generate",
     "typecheck": "pnpm -r typecheck",
     "pretest": "pnpm db:generate",
-    "test": "pnpm -r test",
+    "test": "ONE_BRAIN_TEST_SCHEMA_PREPARED=0 bash scripts/migrate_up.sh && ONE_BRAIN_TEST_SCHEMA_PREPARED=1 pnpm -r --workspace-concurrency=1 test",
     "dev": "tsx services/ingest-service/src/server.ts",
     "dev:platform-api": "pnpm --filter @one-brain/platform-api dev & node --env-file=.env --import tsx/esm services/ingest-service/src/worker.ts &",
     "dev:ingest": "tsx services/ingest-service/src/server.ts",

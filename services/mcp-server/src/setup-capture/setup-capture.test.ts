@@ -17,7 +17,7 @@ beforeAll(async () => {
       DATABASE_URL: process.env.DATABASE_URL ?? "postgresql://one_brain:one_brain@localhost:55432/one_brain",
     },
   });
-});
+}, 30_000);
 
 async function buildClaims(): Promise<Claims> {
   const tenantId = `setup-tenant-${randomUUID()}`;

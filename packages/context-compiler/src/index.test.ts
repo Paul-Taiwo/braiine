@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { execSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { upsertFact } from "@one-brain/ingest-service";
+import { upsertFact } from "@one-brain/continuity-writes/test-fixtures";
 
 beforeAll(() => {
   process.env.DATABASE_URL = process.env.DATABASE_URL ?? "postgresql://one_brain:one_brain@localhost:55432/one_brain";
@@ -15,7 +15,7 @@ beforeAll(() => {
       DATABASE_URL: process.env.DATABASE_URL
     }
   });
-});
+}, 90_000);
 
 describe("context compiler", () => {
   it("builds budget-aware packet", async () => {
@@ -71,7 +71,7 @@ describe("context compiler", () => {
       key: "jet-game.notes",
       valueJson: { value: "should not pass channel filter" },
       confidence: 0.95,
-      scope: { scopeType: "org", scopeId: "team-1", projectId: "jet-game" }
+      scope: { scopeType: "org", scopeId: tenantId, projectId: "jet-game" }
     });
 
     const packet = await compileContextPacket({

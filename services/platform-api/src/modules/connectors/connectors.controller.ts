@@ -3,6 +3,7 @@ import {
   Body,
   Controller,
   Delete,
+  ForbiddenException,
   Get,
   Param,
   Post,
@@ -53,14 +54,25 @@ export class ConnectorsController {
     @Param('kind') kind: string,
     @Query('code') code: string,
     @Query('state') state: string,
+    @Query() query: Record<string, unknown>,
+    @Req() req: RequestWithAuthContext,
     @Res() res: Response,
   ) {
     if (!code || !state) throw new BadRequestException('code and state are required');
     const parsed = this.connectorsService.verifyState(state);
     if (parsed.kind !== kind) throw new BadRequestException('State/kind mismatch');
-    const conn = await this.connectorsService.createConnectionFromCallback({ ...parsed, code });
+    if (parsed.userId !== req.sessionUser?.id) {
+      throw new ForbiddenException('This connection was started in a different session');
+    }
+    const conn = await this.connectorsService.createConnectionFromCallback({
+      ...parsed,
+      code,
+      query: Object.fromEntries(
+        Object.entries(query).filter((entry): entry is [string, string] => typeof entry[1] === 'string'),
+      ),
+    });
     const webAppUrl = process.env.WEB_APP_URL ?? 'http://localhost:3000';
-    res.redirect(`${webAppUrl}/settings/connections?connected=${conn.id}`);
+    res.redirect(`${webAppUrl}/connections?connected=${conn.id}`);
   }
 
   @ApiOperation({ summary: 'List connections for the workspace' })
@@ -90,6 +102,7 @@ export class ConnectorsController {
   rootCandidates(@Param('id') id: string, @Req() req: RequestWithAuthContext) {
     return this.connectorsService.listRootCandidates({
       tenantId: req.sessionUser!.tenantId,
+      userId: req.sessionUser!.id,
       connectionId: id,
     });
   }

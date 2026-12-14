@@ -3,11 +3,12 @@ import { execSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { prisma } from "@one-brain/db";
-import { clearAdapters, registerAdapter, FakeAdapter } from "@one-brain/connectors";
+import { ConnectorAuthError, clearAdapters, registerAdapter, FakeAdapter } from "@one-brain/connectors";
 import { ConnectorsService } from "./connectors.service.js";
 
 const tenantIds: string[] = [];
 const userIds: string[] = [];
+const fake = new FakeAdapter();
 const enqueue = vi.fn<(rootId: string, kind: string) => Promise<undefined>>(async () => undefined);
 const service = new ConnectorsService(
   { client: prisma } as never,
@@ -41,7 +42,7 @@ beforeAll(() => {
   const rootDir = fileURLToPath(new URL("../../../../../", import.meta.url));
   execSync("bash scripts/migrate_up.sh", { cwd: rootDir, stdio: "inherit", env: { ...process.env } });
   clearAdapters();
-  registerAdapter(new FakeAdapter());
+  registerAdapter(fake);
 });
 
 afterAll(async () => {
@@ -61,6 +62,14 @@ describe("ConnectorsService", () => {
     const row = await prisma.connection.findUnique({ where: { id: conn.id } });
     expect(row?.externalWorkspaceId).toBe("fake-workspace");
     expect(row?.credentialsEncrypted).not.toContain("fake-token");
+  });
+
+  it("hands the provider's callback query to the adapter", async () => {
+    const userId = await makeUser();
+    const tenantId = await makeTenant({ isPersonal: true });
+    await service.createConnectionFromCallback({ tenantId, userId, kind: "fake", code: "abc",
+      query: { installation_id: "42", setup_action: "install" } });
+    expect(fake.lastExchangeQuery).toEqual({ installation_id: "42", setup_action: "install" });
   });
 
   it("addRoot enforces the plan sourceRoots cap and enqueues initial sync", async () => {
@@ -91,6 +100,28 @@ describe("ConnectorsService", () => {
     expect(conn.id).toBeTruthy();
   });
 
+  it("only owners and admins can list what a source offers to sync", async () => {
+    const admin = await makeUser();
+    const member = await makeUser();
+    const tenantId = await makeTenant({ isPersonal: false });
+    await prisma.userTenantMembership.create({ data: { userId: admin, tenantId, role: "admin" } });
+    await prisma.userTenantMembership.create({ data: { userId: member, tenantId, role: "member" } });
+    const conn = await service.createConnectionFromCallback({ tenantId, userId: admin, kind: "fake", code: "x" });
+    await expect(service.listRootCandidates({ tenantId, userId: member, connectionId: conn.id })).rejects.toThrow(/admin/i);
+    await expect(service.listRootCandidates({ tenantId, userId: admin, connectionId: conn.id })).resolves.toHaveProperty("candidates");
+  });
+
+  it("asks for re-authentication when the source rejects the token while listing", async () => {
+    const userId = await makeUser();
+    const tenantId = await makeTenant({ isPersonal: true });
+    const conn = await service.createConnectionFromCallback({ tenantId, userId, kind: "fake", code: "abc" });
+    const listRoots = vi.spyOn(fake, "listRoots").mockRejectedValueOnce(new ConnectorAuthError("Fake API 401"));
+    await expect(service.listRootCandidates({ tenantId, userId, connectionId: conn.id })).rejects.toThrow();
+    const row = await prisma.connection.findUniqueOrThrow({ where: { id: conn.id } });
+    expect(row.status).toBe("auth_error");
+    listRoots.mockRestore();
+  });
+
   it("removeRoot tombstones and disconnect pauses the connection", async () => {
     const userId = await makeUser();
     const tenantId = await makeTenant({ isPersonal: true });
@@ -106,9 +137,21 @@ describe("ConnectorsService", () => {
 
   it("authorize-url state round-trips through verifyState", async () => {
     process.env.JWT_SECRET = process.env.JWT_SECRET ?? "dev-secret";
-    const { url } = service.buildAuthorizeUrl({ tenantId: "t1", userId: "u1", kind: "fake" });
+    const userId = await makeUser();
+    const tenantId = await makeTenant({ isPersonal: true });
+    const { url } = await service.buildAuthorizeUrl({ tenantId, userId, kind: "fake" });
     const state = new URL(url).searchParams.get("state")!;
-    expect(service.verifyState(state)).toMatchObject({ tenantId: "t1", userId: "u1", kind: "fake" });
+    expect(service.verifyState(state)).toMatchObject({ tenantId, userId, kind: "fake" });
+  });
+
+  it("only owners and admins get a sign-in link for a source", async () => {
+    const admin = await makeUser();
+    const member = await makeUser();
+    const tenantId = await makeTenant({ isPersonal: false });
+    await prisma.userTenantMembership.create({ data: { userId: admin, tenantId, role: "admin" } });
+    await prisma.userTenantMembership.create({ data: { userId: member, tenantId, role: "member" } });
+    await expect(service.buildAuthorizeUrl({ tenantId, userId: member, kind: "fake" })).rejects.toThrow(/admin/i);
+    await expect(service.buildAuthorizeUrl({ tenantId, userId: admin, kind: "fake" })).resolves.toHaveProperty("url");
   });
 });
 

@@ -24,7 +24,7 @@ beforeAll(() => {
       DATABASE_URL: process.env.DATABASE_URL ?? "postgresql://one_brain:one_brain@localhost:55432/one_brain"
     }
   });
-});
+}, 30_000);
 
 describe("mcp stdio handler", () => {
   it("supports initialize and tools/list", async () => {
@@ -43,6 +43,7 @@ describe("mcp stdio handler", () => {
 
     expect(tools.tools.length).toBeGreaterThan(0);
     expect(tools.tools.some((tool) => tool.name === "brain_search")).toBe(true);
+    expect(tools.tools.some((tool) => tool.name === "brain_decision_history")).toBe(true);
   });
 
   it("calls a tool through tools/call", async () => {

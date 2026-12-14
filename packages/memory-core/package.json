@@ -12,9 +12,10 @@
     "build": "tsc -p tsconfig.json",
     "lint": "eslint src --ext .ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "vitest run --passWithNoTests"
+    "test": "vitest run --hookTimeout=90000 --testTimeout=20000 --passWithNoTests"
   },
   "dependencies": {
+    "@one-brain/continuity-writes": "workspace:*",
     "@one-brain/contracts": "workspace:*",
     "@one-brain/db": "workspace:*",
     "@one-brain/embeddings": "workspace:*",

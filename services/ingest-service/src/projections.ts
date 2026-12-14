@@ -1,5 +1,7 @@
+import { continuityNow, projectGenericCommand } from "@one-brain/continuity-writes";
 import { prisma } from "@one-brain/db";
 import { toJson } from "./db.js";
+import { projectQueuedRecord } from "./command-projection.js";
 
 export type EventLogRow = {
   id: string;
@@ -30,29 +32,12 @@ export function toScopeProjection(row: EventLogRow) {
   };
 }
 
-// projectWorkingState uses raw SQL because it needs an atomic version increment
-// (version = working_state.version + 1) in a single ON CONFLICT DO UPDATE.
 export async function projectWorkingState(row: EventLogRow): Promise<void> {
-  const stateValue = JSON.stringify({
-    eventId: row.id,
-    eventType: row.event_type,
-    actorId: row.actor_id,
-    sourceRef: row.source_ref,
-    scope: toScopeProjection(row),
-    payload: row.payload_json,
-    observedAt: new Date().toISOString()
-  });
-
-  await prisma.$executeRaw`
-    INSERT INTO working_state (tenant_id, scope_type, scope_id, state_key, state_value, version, source_event_id)
-    VALUES (${row.tenant_id}, ${row.scope_type}, ${row.scope_id}, 'last_event', ${stateValue}::jsonb, 1, ${row.id})
-    ON CONFLICT (tenant_id, scope_type, scope_id, state_key)
-    DO UPDATE SET
-      state_value    = EXCLUDED.state_value,
-      version        = working_state.version + 1,
-      source_event_id = EXCLUDED.source_event_id,
-      updated_at     = now()
-  `;
+  if (!row.actor_id) throw new Error("PROJECTION_UNCERTAIN: Command actor is missing");
+  await projectGenericCommand({ id: row.id, tenantId: row.tenant_id,
+    principal: { kind: "user", userId: row.actor_id },
+    scope: { scopeType: row.scope_type, scopeId: row.scope_id, projectId: row.project_id },
+    eventType: row.event_type, payload: row.payload_json });
 }
 
 export async function projectEvidenceState(row: EventLogRow): Promise<void> {
@@ -77,183 +62,27 @@ export async function projectEvidenceState(row: EventLogRow): Promise<void> {
       scopeType: row.scope_type,
       scopeId: row.scope_id,
       eventId: row.id,
-      linksJson: toJson(serializedLinks)
+      linksJson: toJson(serializedLinks),
+      updatedAt: continuityNow()
     },
     update: {
       linksJson: toJson(serializedLinks),
-      updatedAt: new Date()
+      updatedAt: continuityNow()
     }
   });
 }
 
 export async function projectFactDecisionTask(row: EventLogRow): Promise<void> {
-  const payload = asObject(row.payload_json);
-  if (!payload) return;
-
-  if (row.event_type === "fact" || row.event_type.startsWith("fact.")) {
-    const key = typeof payload.key === "string" ? payload.key : null;
-    const valueJson = asObject(payload.valueJson);
-    if (key && valueJson) {
-      const factId = typeof payload.id === "string" ? payload.id : `fact_${row.id}`;
-      const validFrom = typeof payload.validFrom === "string" ? new Date(payload.validFrom) : null;
-      const validUntil = typeof payload.validUntil === "string" ? new Date(payload.validUntil) : null;
-      const supersedesFactId = typeof payload.supersedesFactId === "string" ? payload.supersedesFactId : null;
-
-      await prisma.fact.upsert({
-        where: { tenantId_id: { tenantId: row.tenant_id, id: factId } },
-        create: {
-          id: factId,
-          tenantId: row.tenant_id,
-          key,
-          valueJson: toJson(valueJson),
-          confidence: typeof payload.confidence === "number" ? payload.confidence : null,
-          sourceRef: row.source_ref,
-          storedBy: row.actor_id ?? "system",
-          validFrom,
-          validUntil,
-          supersedesFactId,
-          linkKind: supersedesFactId ? "supersedes" : null
-        },
-        update: {
-          key,
-          valueJson: toJson(valueJson),
-          confidence: typeof payload.confidence === "number" ? payload.confidence : null,
-          sourceRef: row.source_ref,
-          storedBy: row.actor_id ?? "system",
-          validFrom,
-          validUntil,
-          supersedesFactId,
-          linkKind: supersedesFactId ? "supersedes" : null
-        }
-      });
-
-      // Expire the superseded fact
-      if (supersedesFactId) {
-        await prisma.fact.updateMany({
-          where: { id: supersedesFactId, tenantId: row.tenant_id },
-          data: { validUntil: new Date() }
-        });
-      }
-    }
-  }
-
-  if (row.event_type === "decision" || row.event_type.startsWith("decision.")) {
-    const title = typeof payload.title === "string" ? payload.title : null;
-    if (title) {
-      const decisionId = typeof payload.id === "string" ? payload.id : `decision_${row.id}`;
-      await prisma.decision.upsert({
-        where: { tenantId_id: { tenantId: row.tenant_id, id: decisionId } },
-        create: {
-          id: decisionId,
-          tenantId: row.tenant_id,
-          title,
-          rationale: typeof payload.rationale === "string" ? payload.rationale : null,
-          ownerId: typeof payload.ownerId === "string" ? payload.ownerId : null,
-          status: typeof payload.status === "string" ? payload.status : "open",
-          sourceRef: row.source_ref,
-          storedBy: row.actor_id ?? "system"
-        },
-        update: {
-          title,
-          rationale: typeof payload.rationale === "string" ? payload.rationale : null,
-          ownerId: typeof payload.ownerId === "string" ? payload.ownerId : null,
-          status: typeof payload.status === "string" ? payload.status : "open",
-          sourceRef: row.source_ref,
-          storedBy: row.actor_id ?? "system"
-        }
-      });
-    }
-  }
-
-  if (row.event_type === "task" || row.event_type.startsWith("task.")) {
-    const title = typeof payload.title === "string" ? payload.title : null;
-    if (title) {
-      const taskId = typeof payload.id === "string" ? payload.id : `task_${row.id}`;
-      const status = typeof payload.status === "string" ? payload.status : "open";
-      const dueAt = typeof payload.dueAt === "string" ? new Date(payload.dueAt) : null;
-
-      await prisma.$transaction(async (tx) => {
-        await tx.task.upsert({
-          where: { tenantId_id: { tenantId: row.tenant_id, id: taskId } },
-          create: {
-            id: taskId,
-            tenantId: row.tenant_id,
-            title,
-            assigneeId: typeof payload.assigneeId === "string" ? payload.assigneeId : null,
-            status,
-            dueAt,
-            sourceRef: row.source_ref,
-            storedBy: row.actor_id ?? "system"
-          },
-          update: {
-            title,
-            assigneeId: typeof payload.assigneeId === "string" ? payload.assigneeId : null,
-            status,
-            dueAt,
-            sourceRef: row.source_ref,
-            storedBy: row.actor_id ?? "system"
-          }
-        });
-
-        await tx.commitment.upsert({
-          where: { id: typeof payload.id === "string" ? payload.id : `commitment_${row.id}` },
-          create: {
-            id: typeof payload.id === "string" ? payload.id : `commitment_${row.id}`,
-            tenantId: row.tenant_id,
-            scopeType: row.scope_type,
-            scopeId: row.scope_id,
-            projectId: row.project_id,
-            workflowId: row.workflow_id,
-            entityId: row.entity_id,
-            title,
-            status,
-            ownerId: typeof payload.assigneeId === "string" ? payload.assigneeId : null,
-            dueAt,
-            sourceEventId: row.id,
-            metadataJson: { taskId, eventType: row.event_type }
-          },
-          update: {
-            title,
-            status,
-            ownerId: typeof payload.assigneeId === "string" ? payload.assigneeId : null,
-            dueAt,
-            sourceEventId: row.id,
-            metadataJson: { taskId, eventType: row.event_type }
-          }
-        });
-      });
-    }
-  }
+  await projectQueuedRecord({ id: row.id, tenantId: row.tenant_id,
+    actorId: row.actor_id, eventType: row.event_type, sourceRef: row.source_ref,
+    scope: { scopeType: row.scope_type, scopeId: row.scope_id, projectId: row.project_id },
+    payload: row.payload_json, workflowId: row.workflow_id, entityId: row.entity_id });
 }
 
 export async function projectConventions(row: EventLogRow): Promise<void> {
   if (row.event_type !== "convention" && !row.event_type.startsWith("convention.")) return;
-  const payload = asObject(row.payload_json);
-  if (!payload) return;
-
-  const key = typeof payload.key === "string" ? payload.key : null;
-  const value = typeof payload.value === "string" ? payload.value : null;
-  if (!key || !value) return;
-
-  await prisma.convention.upsert({
-    where: { tenantId_scopeType_scopeId_key: { tenantId: row.tenant_id, scopeType: row.scope_type, scopeId: row.scope_id, key } },
-    create: {
-      id: `conv_${row.id}`,
-      tenantId: row.tenant_id,
-      scopeType: row.scope_type,
-      scopeId: row.scope_id,
-      projectId: row.project_id,
-      workflowId: row.workflow_id,
-      entityId: row.entity_id,
-      category: typeof payload.category === "string" ? payload.category : null,
-      key,
-      value,
-      source: row.source_ref ?? `event://${row.id}`
-    },
-    update: {
-      value,
-      source: row.source_ref ?? `event://${row.id}`,
-      category: typeof payload.category === "string" ? payload.category : null
-    }
-  });
+  await projectQueuedRecord({ id: row.id, tenantId: row.tenant_id,
+    actorId: row.actor_id, eventType: row.event_type, sourceRef: row.source_ref,
+    scope: { scopeType: row.scope_type, scopeId: row.scope_id, projectId: row.project_id },
+    payload: row.payload_json, workflowId: row.workflow_id, entityId: row.entity_id });
 }

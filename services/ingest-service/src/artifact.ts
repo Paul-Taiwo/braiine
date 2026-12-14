@@ -1,9 +1,11 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import matter from "gray-matter";
+import { commitArtifactCreate, prepareArtifactCreate,
+  queueArtifactStorageCleanup, releaseArtifactStorageCleanup } from "@one-brain/continuity-writes";
 import { embedText, toVectorLiteral } from "@one-brain/embeddings";
-import { getObject, putObject, deleteObject } from "@one-brain/storage";
-import { ensureTenant, prisma, toJson, type ScopedLocator } from "./db.js";
+import { getObject, putObject } from "@one-brain/storage";
+import { prisma, type ScopedLocator } from "./db.js";
 
 export type ArtifactType = "skill" | "doc" | "data" | "template" | "persona";
 export type ArtifactVisibility = "private" | "project" | "org";
@@ -17,16 +19,41 @@ export type ArtifactCreate = {
   content: string;
   visibility: ArtifactVisibility;
   scope: ScopedLocator;
-  storedBy?: string;
+  storedBy: string;
   description?: string;
   folderId?: string;
   path?: string;
   index?: boolean;
 };
 
+export type HiddenResources = { allArtifacts: boolean; artifactIds: string[]; allFolders: boolean; folderIds: string[] };
+
+const NOTHING_HIDDEN: HiddenResources = { allArtifacts: false, artifactIds: [], allFolders: false, folderIds: [] };
+
+export function isHiddenFolder(hidden: HiddenResources, folderId: string): boolean {
+  return hidden.allFolders || hidden.folderIds.includes(folderId);
+}
+
+export function isHiddenArtifact(hidden: HiddenResources, artifact: { id: string; folderId: string | null }): boolean {
+  return hidden.allArtifacts || hidden.artifactIds.includes(artifact.id)
+    || (artifact.folderId !== null && isHiddenFolder(hidden, artifact.folderId));
+}
+
+function visibleArtifactWhere(hidden: HiddenResources): Prisma.ArtifactWhereInput {
+  if (hidden.allArtifacts) return { id: { in: [] } };
+  return { AND: [
+    hidden.artifactIds.length ? { id: { notIn: hidden.artifactIds } } : {},
+    hidden.allFolders ? { folderId: null }
+      : hidden.folderIds.length ? { OR: [{ folderId: null }, { folderId: { notIn: hidden.folderIds } }] } : {}
+  ] };
+}
+
+export type SkillAccess = { hidden: HiddenResources; actorId: string; scope: ScopedLocator };
+
 export type ArtifactListOptions = {
   type?: ArtifactType;
   limit?: number;
+  hidden?: HiddenResources;
 };
 
 export type ParsedSkillMeta = {
@@ -105,114 +132,84 @@ export function parseSkillFrontmatter(content: string): ParsedSkillMeta {
   return parseSkillFrontmatterRaw(content).meta;
 }
 
-async function upsertVectorRecord(params: {
-  tenantId: string;
+export type PreparedArtifactChunk = {
   sourceId: string;
   chunkText: string;
-  metadata: Record<string, unknown>;
-}): Promise<void> {
-  const vectorId = createHash("sha256")
-    .update(`${params.tenantId}:artifacts:${params.sourceId}`)
-    .digest("hex");
-  const embedding = toVectorLiteral(await embedText(params.chunkText));
-  const metadataJson = JSON.stringify(params.metadata);
+  embedding: string;
+  metadataJson: string;
+};
 
-  await prisma.$executeRaw`
-    INSERT INTO vector_records (vector_id, tenant_id, source_table, source_id, chunk_text, embedding, metadata_json)
-    VALUES (${vectorId}, ${params.tenantId}, 'artifacts', ${params.sourceId}, ${params.chunkText}, ${embedding}::vector, ${metadataJson}::jsonb)
-    ON CONFLICT (vector_id) DO UPDATE SET
-      chunk_text    = EXCLUDED.chunk_text,
-      embedding     = EXCLUDED.embedding,
-      metadata_json = EXCLUDED.metadata_json
-  `;
+export function artifactMetadata(value: Prisma.JsonValue): Prisma.JsonObject {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : {};
 }
 
-export async function indexArtifactChunks(input: {
+export function pendingArtifactStorageDeletes(value: Prisma.JsonValue): string[] {
+  const pending = artifactMetadata(value).pendingStorageDeletes;
+  return Array.isArray(pending) ? pending.filter((key): key is string => typeof key === "string") : [];
+}
+
+export async function queueLegacyArtifactStorageCleanup(tenantId: string, artifactId: string): Promise<void> {
+  const artifact = await prisma.artifact.findUnique({ where: { tenantId_id: { tenantId, id: artifactId } } });
+  if (!artifact) return;
+  const prefix = `${tenantId}/artifacts/${artifactId}/`;
+  for (const key of pendingArtifactStorageDeletes(artifact.parsedMeta)) {
+    if (key === artifact.storageKey || !key.startsWith(prefix)) continue;
+    await queueArtifactStorageCleanup(tenantId, key);
+    await releaseArtifactStorageCleanup(tenantId, key);
+  }
+}
+
+export async function prepareArtifactChunks(input: {
   artifactId: string;
   tenantId: string;
   content: string;
-}): Promise<number> {
+}): Promise<PreparedArtifactChunk[]> {
   const chunks = splitIntoChunks(input.content);
-  for (let index = 0; index < chunks.length; index += 1) {
-    await upsertVectorRecord({
-      tenantId: input.tenantId,
-      sourceId: `${input.artifactId}:chunk:${index}`,
-      chunkText: chunks[index],
-      metadata: {
+  return Promise.all(chunks.map(async (chunkText, index) => ({
+    sourceId: `${input.artifactId}:chunk:${index}`,
+    chunkText,
+    embedding: toVectorLiteral(await embedText(chunkText)),
+    metadataJson: JSON.stringify({
         artifactId: input.artifactId,
         chunkIndex: index,
         citation: `artifact://${input.artifactId}`,
         updatedAt: new Date().toISOString()
-      }
-    });
-  }
-  // Drop stale chunks left over from a previous, longer version of this artifact.
-  await prisma.$executeRaw`
-    DELETE FROM vector_records
-    WHERE tenant_id = ${input.tenantId}
-      AND source_table = 'artifacts'
-      AND source_id LIKE ${`${input.artifactId}:chunk:%`}
-      AND (regexp_replace(source_id, '^.*:chunk:', ''))::int >= ${chunks.length}
-  `;
-  return chunks.length;
+      })
+  })));
 }
 
 export async function createArtifact(input: ArtifactCreate): Promise<{ id: string }> {
-  await ensureTenant(input.tenantId);
-
   const baseName = sanitizeFileName(input.name);
-  const storageKey = `${input.tenantId}/artifacts/${input.id}/${baseName}`;
-  await putObject(storageKey, input.content, input.mimeType);
-
+  const storageKey = `${input.tenantId}/artifacts/${input.id}/revisions/${randomUUID()}-${baseName}`;
   const parsedMeta =
     input.artifactType === "skill"
       ? parseSkillFrontmatter(input.content)
       : {};
   const description = input.description ?? (typeof parsedMeta.description === "string" ? parsedMeta.description : null);
-
-  let row: { id: string };
+  const principal = { kind: "user" as const, userId: input.storedBy };
+  const prepared = await prepareArtifactCreate({ tenantId: input.tenantId,
+    artifactId: input.id, name: input.name, description,
+    artifactType: input.artifactType, mimeType: input.mimeType,
+    storageKey, contentHash: createHash("sha256").update(input.content).digest("hex"),
+    sizeBytes: Buffer.byteLength(input.content, "utf-8"),
+    visibility: input.visibility, scope: input.scope,
+    parsedMeta: JSON.parse(JSON.stringify(parsedMeta)) as Record<string, unknown>,
+    storedBy: input.storedBy, folderId: input.folderId ?? null,
+    path: input.path ?? null, shouldIndex: input.index ?? true,
+    operationKey: `artifact:create:${input.tenantId}:${input.id}`, principal });
+  await queueArtifactStorageCleanup(input.tenantId, storageKey);
   try {
-    row = await prisma.artifact.create({
-      data: {
-        id: input.id,
-        tenantId: input.tenantId,
-        name: input.name,
-        description,
-        artifactType: input.artifactType,
-        mimeType: input.mimeType,
-        storageKey,
-        sizeBytes: Buffer.byteLength(input.content, "utf-8"),
-        visibility: input.visibility,
-        scopeType: input.scope.scopeType,
-        scopeId: input.scope.scopeId,
-        projectId: input.scope.projectId ?? null,
-        parsedMeta: toJson(parsedMeta),
-        storedBy: input.storedBy ?? "system",
-        folderId: input.folderId ?? null,
-        path: input.path ?? null
-      },
-      select: { id: true }
-    });
-  } catch (e) {
-    // Don't leave the just-written object orphaned if the row insert fails.
-    await deleteObject(storageKey).catch(() => {});
-    throw e;
+    await putObject(storageKey, input.content, input.mimeType);
+    const result = await commitArtifactCreate(prepared);
+    if (result.alreadyApplied) {
+      await releaseArtifactStorageCleanup(input.tenantId, storageKey);
+      return { id: result.id };
+    }
+  } catch (error) {
+    await releaseArtifactStorageCleanup(input.tenantId, storageKey);
+    throw error;
   }
-
-  const shouldVectorize = (input.index ?? true) && input.mimeType.startsWith("text/");
-  if (shouldVectorize) {
-    const chunkCount = await indexArtifactChunks({
-      artifactId: input.id,
-      tenantId: input.tenantId,
-      content: input.content
-    });
-    await prisma.artifact.update({
-      where: { tenantId_id: { tenantId: input.tenantId, id: input.id } },
-      data: { vectorized: true, chunkCount }
-    });
-  }
-
-  return { id: row.id };
+  return { id: input.id };
 }
 
 export async function listArtifacts(
@@ -234,14 +231,15 @@ export async function listArtifacts(
     where: {
       tenantId,
       ...(options?.type ? { artifactType: options.type } : {}),
-      OR: visibilityClauses
+      OR: visibilityClauses,
+      ...visibleArtifactWhere(options?.hidden ?? NOTHING_HIDDEN)
     },
     orderBy: { createdAt: "desc" },
     take: options?.limit ?? 50
   });
 }
 
-function canReadArtifact(record: {
+export function canReadArtifact(record: {
   visibility: string;
   storedBy: string | null;
   projectId: string | null;
@@ -297,7 +295,8 @@ export type LoadedSkill = {
 
 async function collectSkillSubtree(
   tenantId: string,
-  rootFolderId: string
+  rootFolderId: string,
+  hidden: HiddenResources
 ): Promise<{ folderPathById: Map<string, string>; folderIds: string[] }> {
   const folderPathById = new Map<string, string>([[rootFolderId, ""]]);
   const folderIds: string[] = [rootFolderId];
@@ -310,6 +309,7 @@ async function collectSkillSubtree(
     if (children.length === 0) break;
     const next: string[] = [];
     for (const c of children) {
+      if (isHiddenFolder(hidden, c.id)) continue;
       const parentPath = folderPathById.get(c.parentId ?? "") ?? "";
       const path = parentPath ? `${parentPath}/${c.name}` : c.name;
       folderPathById.set(c.id, path);
@@ -327,21 +327,23 @@ function virtualPathFor(artifact: { path: string | null; name: string; folderId:
   return folderPath ? `${folderPath}/${artifact.name}` : artifact.name;
 }
 
-export async function loadSkill(tenantId: string, folderId: string): Promise<LoadedSkill> {
+export async function loadSkill(tenantId: string, folderId: string, access?: SkillAccess): Promise<LoadedSkill> {
+  const hidden = access?.hidden ?? NOTHING_HIDDEN;
   const folder = await prisma.knowledgeFolder.findFirst({
     where: { id: folderId, tenantId, folderKind: "skills" }
   });
-  if (!folder) {
+  if (!folder || isHiddenFolder(hidden, folderId)) {
     const error = new Error(`Skill not found: ${folderId}`) as Error & { code?: string };
     error.code = "NOT_FOUND";
     throw error;
   }
 
-  const { folderPathById, folderIds } = await collectSkillSubtree(tenantId, folderId);
-  const artifacts = await prisma.artifact.findMany({
+  const { folderPathById, folderIds } = await collectSkillSubtree(tenantId, folderId, hidden);
+  const artifacts = (await prisma.artifact.findMany({
     where: { tenantId, folderId: { in: folderIds } },
     orderBy: { createdAt: "asc" }
-  });
+  })).filter((artifact) => !isHiddenArtifact(hidden, artifact)
+    && (!access || canReadArtifact(artifact, access.actorId, access.scope)));
 
   const skillMd = artifacts.find((a) => virtualPathFor(a, folderPathById) === "SKILL.md")
     ?? artifacts.find((a) => a.name === "SKILL.md" && a.folderId === folderId);
@@ -381,21 +383,22 @@ export async function readSkillFile(
   actorId: string,
   scope: ScopedLocator,
   folderId: string,
-  path: string
+  path: string,
+  hidden: HiddenResources = NOTHING_HIDDEN
 ): Promise<{ artifactId: string; path: string; mimeType: string; content: Buffer | string }> {
   const folder = await prisma.knowledgeFolder.findFirst({
     where: { id: folderId, tenantId, folderKind: "skills" }
   });
-  if (!folder) {
+  if (!folder || isHiddenFolder(hidden, folderId)) {
     const error = new Error(`Skill not found: ${folderId}`) as Error & { code?: string };
     error.code = "NOT_FOUND";
     throw error;
   }
 
-  const { folderPathById, folderIds } = await collectSkillSubtree(tenantId, folderId);
-  const artifacts = await prisma.artifact.findMany({
+  const { folderPathById, folderIds } = await collectSkillSubtree(tenantId, folderId, hidden);
+  const artifacts = (await prisma.artifact.findMany({
     where: { tenantId, folderId: { in: folderIds } }
-  });
+  })).filter((artifact) => !isHiddenArtifact(hidden, artifact));
 
   const record = artifacts.find((a) => virtualPathFor(a, folderPathById) === path)
     ?? (path.includes("/") ? null : artifacts.find((a) => a.name === path && a.folderId === folderId));

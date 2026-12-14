@@ -98,6 +98,67 @@ export async function embedText(
   return vector;
 }
 
+export async function embedTexts(
+  texts: string[],
+  config: EmbeddingConfig = loadEmbeddingConfig(),
+  createClient: (apiKey: string, baseURL?: string) => { embeddings: { create: (input: {
+    model: string; input: string[]; dimensions?: number
+  }) => Promise<{ data: Array<{ index: number; embedding: number[] }> }> } } = createOpenAIClient
+): Promise<number[][]> {
+  if (texts.length === 0) return [];
+  if (config.provider !== "openai") return texts.map((text) => deterministicEmbedding(text, config.dim));
+  if (!config.openaiApiKey) {
+    throw new Error("EMBEDDING_PROVIDER=openai but OPENAI_API_KEY is unset");
+  }
+  const response = await createClient(config.openaiApiKey, config.openaiBaseUrl).embeddings.create({
+    model: config.openaiModel, input: texts, dimensions: config.dim
+  });
+  const vectors: Array<number[] | undefined> = new Array(texts.length);
+  for (const item of response.data) {
+    if (!Number.isInteger(item.index) || item.index < 0 || item.index >= texts.length
+      || vectors[item.index]) throw new Error("OpenAI returned invalid embedding indexes");
+    if (item.embedding.length !== config.dim) {
+      throw new Error(`OpenAI vector dim ${item.embedding.length} != configured ${config.dim} (model=${config.openaiModel})`);
+    }
+    vectors[item.index] = item.embedding;
+  }
+  if (vectors.some((vector) => vector === undefined)) throw new Error("OpenAI returned incomplete embeddings");
+  return vectors as number[][];
+}
+
+const QUERY_CACHE_LIMIT = 512;
+const QUERY_CACHE_TTL_MS = 5 * 60_000;
+const queryCache = new Map<string, { expiresAt: number; vector: Promise<number[]> }>();
+
+export async function embedQueryText(
+  text: string,
+  config: EmbeddingConfig = loadEmbeddingConfig(),
+  createClient: Parameters<typeof embedText>[2] = createOpenAIClient,
+  now: () => number = Date.now
+): Promise<number[]> {
+  const normalized = text.trim().replace(/\s+/g, " ").toLowerCase();
+  const key = JSON.stringify([config.provider, config.openaiModel, config.dim,
+    config.openaiBaseUrl ?? null, normalized]);
+  const cached = queryCache.get(key);
+  if (cached && cached.expiresAt > now()) {
+    queryCache.delete(key);
+    queryCache.set(key, cached);
+    return cached.vector;
+  }
+  queryCache.delete(key);
+  const vector = embedText(normalized, config, createClient);
+  queryCache.set(key, { expiresAt: now() + QUERY_CACHE_TTL_MS, vector });
+  if (queryCache.size > QUERY_CACHE_LIMIT) {
+    queryCache.delete(queryCache.keys().next().value!);
+  }
+  try {
+    return await vector;
+  } catch (error) {
+    queryCache.delete(key);
+    throw error;
+  }
+}
+
 export function toVectorLiteral(vector: number[]): string {
   return `[${vector.join(",")}]`;
 }

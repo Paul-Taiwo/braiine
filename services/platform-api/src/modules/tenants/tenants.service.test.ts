@@ -30,6 +30,7 @@ beforeAll(() => {
 afterAll(async () => {
   await prisma.tenantInvite.deleteMany({ where: { tenantId: { in: tenantIds } } });
   await prisma.userTenantMembership.deleteMany({ where: { tenantId: { in: tenantIds } } });
+  await prisma.convention.deleteMany({ where: { tenantId: { in: tenantIds } } });
   await prisma.tenant.deleteMany({ where: { id: { in: tenantIds } } });
   await prisma.user.deleteMany({ where: { id: { in: userIds } } });
 });
@@ -71,5 +72,15 @@ describe("inviteMember seat cap", () => {
 
     const result = await service.inviteMember(tenantId, ownerId, `fine-${randomUUID().slice(0, 6)}@test.local`, "member");
     expect(result.inviteId).toBeTruthy();
+  });
+});
+
+describe("deleteOrganization", () => {
+  it("deletes a new organization together with its starter conventions", async () => {
+    const ownerId = await makeUser();
+    const { id: tenantId } = await service.createOrganization(ownerId, `delete-test-${randomUUID().slice(0, 8)}`);
+    await expect(service.deleteOrganization(tenantId, ownerId)).resolves.toEqual({ ok: true });
+    expect(await prisma.tenant.findUnique({ where: { id: tenantId } })).toBeNull();
+    expect(await prisma.convention.count({ where: { tenantId } })).toBe(0);
   });
 });

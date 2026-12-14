@@ -41,6 +41,7 @@ function pageTitle(page: NotionPage): string {
 
 export class NotionAdapter implements ConnectorAdapter {
   readonly kind = "notion";
+  readonly requiredEnv = ["NOTION_CLIENT_ID", "NOTION_CLIENT_SECRET", "NOTION_REDIRECT_URI"] as const;
 
   buildAuthUrl(state: string): string {
     const url = new URL("https://api.notion.com/v1/oauth/authorize");

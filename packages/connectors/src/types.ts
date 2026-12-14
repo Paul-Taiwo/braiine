@@ -1,5 +1,7 @@
 export interface ConnectorCredentials {
   accessToken: string;
+  refreshToken?: string;
+  expiresAt?: number;
   [k: string]: unknown;
 }
 
@@ -31,12 +33,15 @@ export interface SourceChangeEvent {
 
 export interface ConnectorAdapter {
   readonly kind: string;
+  readonly requiredEnv?: readonly string[];
+  readonly reconcileIntervalMs?: number;
   buildAuthUrl(state: string): string;
-  exchangeCode(code: string): Promise<{
+  exchangeCode(code: string, query?: Readonly<Record<string, string>>): Promise<{
     credentials: ConnectorCredentials;
     externalWorkspaceId: string;
     externalWorkspaceName: string;
   }>;
+  refreshCredentials?(creds: ConnectorCredentials): Promise<ConnectorCredentials>;
   listRoots(creds: ConnectorCredentials): Promise<RootCandidate[]>;
   fetchTree(creds: ConnectorCredentials, rootExternalId: string): Promise<SourceUnit[]>;
   fetchContent(creds: ConnectorCredentials, unit: SourceUnit): Promise<NormalizedDocument>;

@@ -111,6 +111,7 @@ export const FactHistoryOutputSchema = z.object({
   factKey: z.string(),
   history: z.array(z.object({
     id: z.string(),
+    revision: z.number().int().positive(),
     key: z.string(),
     valueJson: z.record(z.string(), z.unknown()),
     confidence: z.number().nullable(),
@@ -127,6 +128,37 @@ export const FactHistoryOutputSchema = z.object({
     createdAt: z.string(),
     updatedAt: z.string()
   }))
+});
+
+export const DecisionHistoryInputSchema = z.object({
+  tenantId: z.string(),
+  actorId: z.string(),
+  scope: SharedScopeSchema,
+  decisionId: z.string().min(1),
+  limit: z.number().int().min(1).max(100).default(50),
+  beforeRevision: z.number().int().positive().optional()
+});
+
+export const DecisionHistoryOutputSchema = z.object({
+  tenantId: z.string(),
+  actorId: z.string(),
+  scope: SharedScopeSchema,
+  decisionId: z.string(),
+  history: z.array(z.object({
+    revision: z.number().int().positive(),
+    title: z.string(),
+    rationale: z.string().nullable(),
+    ownerId: z.string().nullable(),
+    status: z.string(),
+    archivedFromStatus: z.string().nullable(),
+    sourceRef: z.string().nullable(),
+    projectId: z.string().nullable(),
+    storedBy: z.string().nullable(),
+    sessionRef: z.string().nullable(),
+    capturedAt: z.string().datetime({ offset: true }),
+    captureKind: z.enum(["baseline", "write", "delete"])
+  })),
+  nextBeforeRevision: z.number().int().positive().nullable()
 });
 
 export const IngestTextInputSchema = z.object({
@@ -200,6 +232,7 @@ export const McpToolNameSchema = z.enum([
   "brain_upsert_fact",
   "brain_record_decision",
   "brain_record_task",
+  "brain_dismiss_possible_duplicate",
   "brain_feedback",
   "brain_resume_state",
   "brain_handoff_state",
@@ -209,6 +242,7 @@ export const McpToolNameSchema = z.enum([
   "brain_get_conventions",
   "brain_profile",
   "brain_fact_history",
+  "brain_decision_history",
   "brain_ingest_text",
   "brain_artifact_list",
   "brain_artifact_read",
@@ -295,6 +329,7 @@ export const MemoryEventWriteSchema = z.object({
   actorId: z.string().optional(),
   sourceType: z.string().optional(),
   sourceRef: z.string().optional(),
+  scope: SharedScopeSchema.optional(),
   payloadJson: z.record(z.string(), z.unknown()),
   idempotencyKey: z.string()
 });
@@ -340,6 +375,8 @@ export const GraphSearchInputSchema = z.object({
 export const FactWriteSchema = z.object({
   id: z.string(),
   tenantId: z.string(),
+  operationId: z.string().min(1).optional(),
+  expectedRevision: z.number().int().nonnegative().optional(),
   key: z.string(),
   valueJson: z.record(z.string(), z.unknown()),
   confidence: z.number().min(0).max(1).optional(),
@@ -361,6 +398,8 @@ export const FactWriteSchema = z.object({
 export const DecisionWriteSchema = z.object({
   id: z.string(),
   tenantId: z.string(),
+  operationId: z.string().min(1).optional(),
+  expectedRevision: z.number().int().nonnegative().optional(),
   title: z.string(),
   rationale: z.string().optional(),
   ownerId: z.string().optional(),
@@ -374,6 +413,8 @@ export const DecisionWriteSchema = z.object({
 export const TaskWriteSchema = z.object({
   id: z.string(),
   tenantId: z.string(),
+  operationId: z.string().min(1).optional(),
+  expectedRevision: z.number().int().nonnegative().optional(),
   title: z.string(),
   assigneeId: z.string().optional(),
   status: z.string().default("open"),
@@ -406,9 +447,11 @@ export const MemoryEventReadSchema = z.object({
   actorId: z.string().nullable(),
   sourceType: z.string().nullable(),
   sourceRef: z.string().nullable(),
+  scope: SharedScopeSchema.optional(),
   payloadJson: z.record(z.string(), z.unknown()),
   idempotencyKey: z.string(),
-  createdAt: z.string().datetime({ offset: true })
+  createdAt: z.string().datetime({ offset: true }),
+  projectedAt: z.string().datetime({ offset: true }).nullable().optional()
 });
 
 export const McpToolRequestSchema = z.object({
@@ -429,6 +472,8 @@ export type SkillsAvailableInput = z.infer<typeof SkillsAvailableInputSchema>;
 export type SkillsAvailableOutput = z.infer<typeof SkillsAvailableOutputSchema>;
 export type FactHistoryInput = z.infer<typeof FactHistoryInputSchema>;
 export type FactHistoryOutput = z.infer<typeof FactHistoryOutputSchema>;
+export type DecisionHistoryInput = z.infer<typeof DecisionHistoryInputSchema>;
+export type DecisionHistoryOutput = z.infer<typeof DecisionHistoryOutputSchema>;
 export type IngestTextInput = z.infer<typeof IngestTextInputSchema>;
 export type IngestTextOutput = z.infer<typeof IngestTextOutputSchema>;
 export type FactRead = z.infer<typeof FactReadSchema>;
