@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: one_brain
+          POSTGRES_PASSWORD: one_brain
+          POSTGRES_DB: one_brain
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U one_brain -d one_brain"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    env:
+      DATABASE_URL: postgresql://one_brain:one_brain@localhost:55432/one_brain
+      JWT_SECRET: dev-secret
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        # Reads version from the root package.json `packageManager` field
+        # so we don't have to keep two pins in sync.
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Test
+        run: pnpm test
+
+      - name: Milestone 3 gate evaluation
+        run: pnpm --filter @one-brain/eval-harness m3:eval
+
+      - name: Upload eval artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-artifacts
+          path: eval_harness/artifacts/latest

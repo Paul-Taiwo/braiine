@@ -1,0 +1,10 @@
+{
+  "id": "incident-response",
+  "name": "Incident Response — Context Under Pressure",
+  "description": "An on-call engineer uses an AI agent during an incident. A second engineer joins with a different agent mid-incident. Tests that the incident timeline, decisions made, and mitigations applied are instantly available to the incoming agent.",
+  "tenantId": "pilot_incident",
+  "actorId": "actor_oncall_b",
+  "defaultTask": "what has happened so far in this incident, what has been tried, and what decisions have been made about remediation",
+  "scope": { "projectId": "proj_incident_2026_04", "channels": ["incidents", "engineering"] },
+  "budget": { "maxTokens": 2000, "mode": "cheap" }
+}

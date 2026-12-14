@@ -1,0 +1,35 @@
+[
+  {
+    "id": "gold-sales-1",
+    "tenantId": "tenant-demo",
+    "actorId": "actor-demo",
+    "task": "prepare renewal blocker context",
+    "requiredFactIds": [],
+    "forbiddenFactIds": ["forbidden-cross-tenant"]
+  },
+  {
+    "id": "gold-recruiting-1",
+    "tenantId": "tenant-demo",
+    "actorId": "actor-demo",
+    "task": "summarize hiring pipeline blockers",
+    "requiredFactIds": [],
+    "forbiddenFactIds": ["forbidden-cross-tenant"]
+  },
+  {
+    "id": "gold-cs-1",
+    "tenantId": "tenant-demo",
+    "actorId": "actor-demo",
+    "task": "compile customer renewal memory",
+    "requiredFactIds": [],
+    "forbiddenFactIds": ["forbidden-cross-tenant"]
+  },
+  {
+    "id": "gold-recall-old-items",
+    "tenantId": "tenant-demo",
+    "actorId": "actor-demo",
+    "task": "quarterly renewal blocker review",
+    "requiredFactIds": ["gsd-fact-renewal", "gsd-decision-renewal", "gsd-task-renewal"],
+    "forbiddenFactIds": ["forbidden-cross-tenant"],
+    "scope": { "channels": [] }
+  }
+]

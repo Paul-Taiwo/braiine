@@ -1,0 +1,818 @@
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
+  // Alpine 3.20+ (node:22-alpine) ships OpenSSL 3, but Prisma's default
+  // linux-musl engine is linked against libssl.so.1.1. Add the openssl-3
+  // musl target so the right engine is generated for the Railway image.
+  binaryTargets   = ["native", "linux-musl-openssl-3.0.x"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  extensions = [vector]
+}
+
+model Tenant {
+  id         String   @id
+  name       String
+  plan        String    @default("free")
+  isPersonal  Boolean   @default(false) @map("is_personal")
+  trialEndsAt DateTime? @map("trial_ends_at")
+  createdAt   DateTime  @default(now()) @map("created_at")
+
+  facts            Fact[]
+  decisions        Decision[]
+  tasks            Task[]
+  memoryEvents     MemoryEvent[]
+  eventLog         EventLog[]
+  eventLinks       EventLink[]
+  workingState     WorkingState[]
+  conventions      Convention[]
+  commitments      Commitment[]
+  packetTraces     PacketTrace[]
+  vectorRecords    VectorRecord[]
+  projectionJobs   ProjectionJob[]
+  evidenceState    EvidenceState[]
+  principals       Principal[]
+  entities         Entity[]
+  entityEdges      EntityEdge[]
+  aclRules         AclRule[]
+  artifacts        Artifact[]
+  knowledgeFolders KnowledgeFolder[]
+  memberships      UserTenantMembership[]
+  subscription     Subscription?
+  usageRecords     UsageRecord[]
+  connections      Connection[]
+  syncRoots        SyncRoot[]
+  syncRuns         SyncRun[]
+  syncedDocuments  SyncedDocument[]
+  invites          TenantInvite[]
+  documentUploads  DocumentUpload[]
+  hookTokens       HookToken[]
+
+  @@map("tenants")
+}
+
+model Principal {
+  id       String @id
+  tenantId String @map("tenant_id")
+  type     String
+  role     String
+  status   String @default("active")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+
+  @@index([tenantId], map: "idx_principals_tenant")
+  @@map("principals")
+}
+
+model MemoryEvent {
+  id             String   @id
+  tenantId       String   @map("tenant_id")
+  eventType      String   @map("event_type")
+  actorId        String?  @map("actor_id")
+  sourceType     String?  @map("source_type")
+  sourceRef      String?  @map("source_ref")
+  payloadJson    Json     @map("payload_json")
+  idempotencyKey String   @map("idempotency_key")
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+
+  @@unique([tenantId, idempotencyKey])
+  @@map("memory_events")
+}
+
+model Fact {
+  id               String
+  tenantId         String    @map("tenant_id")
+  key              String
+  valueJson        Json      @map("value_json")
+  confidence       Decimal?
+  sourceRef        String?   @map("source_ref")
+  category         String?
+  memoryTier       String?   @map("memory_tier")
+  projectId        String?   @map("project_id")
+  validFrom        DateTime? @map("valid_from")
+  validUntil       DateTime? @map("valid_until")
+  staleAt          DateTime? @map("stale_at")
+  supersedesFactId String?   @map("supersedes_fact_id")
+  linkedFactId     String?   @map("linked_fact_id")
+  linkKind         String?   @map("link_kind")
+  storedBy         String?   @map("stored_by")
+  sessionRef       String?   @map("session_ref")
+  scopeType        String    @default("org") @map("scope_type")
+  scopeId          String    @default("system") @map("scope_id")
+  agentId          String?   @map("agent_id")
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @default(now()) @updatedAt @map("updated_at")
+
+  /// Generated tsvector column for BM25 / full-text search via brain_graph_search.
+  /// Created and indexed by migration 20260502190000_post_baseline_extras using
+  /// raw SQL (GENERATED ALWAYS + GIN index). Declared here as Unsupported so
+  /// Prisma migrate doesn't see it as drift and try to drop it.
+  searchTsv Unsupported("tsvector")? @default(dbgenerated()) @map("search_tsv")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+
+  @@id([tenantId, id])
+  @@index([tenantId], map: "idx_facts_tenant")
+  @@index([searchTsv], type: Gin, map: "idx_facts_tsv")
+  @@map("facts")
+}
+
+model Artifact {
+  id           String
+  tenantId     String   @map("tenant_id")
+  name         String
+  description  String?
+  artifactType String   @map("artifact_type")
+  mimeType     String   @map("mime_type")
+  storageKey   String   @map("storage_key")
+  sizeBytes    BigInt   @default(0) @map("size_bytes")
+  visibility   String   @default("private")
+  scopeType    String   @map("scope_type")
+  scopeId      String   @map("scope_id")
+  projectId    String?  @map("project_id")
+  vectorized   Boolean  @default(false)
+  chunkCount   Int      @default(0) @map("chunk_count")
+  parsedMeta   Json     @default("{}") @map("parsed_meta")
+  storedBy     String?  @map("stored_by")
+  folderId     String?  @map("folder_id")
+  path         String?
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @default(now()) @updatedAt @map("updated_at")
+
+  tenant Tenant           @relation(fields: [tenantId], references: [id])
+  folder KnowledgeFolder? @relation(fields: [folderId], references: [id], onDelete: SetNull)
+
+  @@index([tenantId, artifactType, visibility, scopeType, scopeId], map: "idx_artifacts_tenant_type_scope")
+  @@index([tenantId, scopeType, scopeId, createdAt(sort: Desc)], map: "idx_artifacts_tenant_scope_created")
+  @@id([tenantId, id])
+  @@index([folderId, path], map: "idx_artifacts_folder_path")
+  @@index([folderId], map: "idx_artifacts_folder")
+  @@map("artifacts")
+}
+
+model Decision {
+  id         String
+  tenantId   String   @map("tenant_id")
+  title      String
+  rationale  String?
+  ownerId    String?  @map("owner_id")
+  status     String   @default("open")
+  archivedFromStatus String? @map("archived_from_status")
+  sourceRef  String?  @map("source_ref")
+  projectId  String?  @map("project_id")
+  storedBy   String?  @map("stored_by")
+  sessionRef String?  @map("session_ref")
+  scopeType  String   @default("org") @map("scope_type")
+  scopeId    String   @default("system") @map("scope_id")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  /// Generated tsvector for relevance-slice candidate selection (see facts.searchTsv).
+  searchTsv Unsupported("tsvector")? @default(dbgenerated()) @map("search_tsv")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+
+  @@id([tenantId, id])
+  @@index([tenantId, scopeType, scopeId], map: "idx_decisions_tenant_scope")
+  @@index([searchTsv], type: Gin, map: "idx_decisions_tsv")
+  @@map("decisions")
+}
+
+model Task {
+  id         String
+  tenantId   String    @map("tenant_id")
+  title      String
+  assigneeId String?   @map("assignee_id")
+  status     String    @default("open")
+  archivedFromStatus String? @map("archived_from_status")
+  dueAt      DateTime? @map("due_at")
+  sourceRef  String?   @map("source_ref")
+  projectId  String?   @map("project_id")
+  storedBy   String?   @map("stored_by")
+  sessionRef String?   @map("session_ref")
+  scopeType  String    @default("org") @map("scope_type")
+  scopeId    String    @default("system") @map("scope_id")
+  createdAt  DateTime  @default(now()) @map("created_at")
+  updatedAt  DateTime  @default(now()) @updatedAt @map("updated_at")
+
+  /// Generated tsvector for relevance-slice candidate selection (see facts.searchTsv).
+  searchTsv Unsupported("tsvector")? @default(dbgenerated()) @map("search_tsv")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+
+  @@id([tenantId, id])
+  @@index([tenantId, scopeType, scopeId], map: "idx_tasks_tenant_scope")
+  @@index([searchTsv], type: Gin, map: "idx_tasks_tsv")
+  @@map("tasks")
+}
+
+model Entity {
+  id         String
+  tenantId   String @map("tenant_id")
+  entityType String @map("entity_type")
+  name       String
+  attrsJson  Json   @default("{}") @map("attrs_json")
+
+  searchTsv Unsupported("tsvector")? @default(dbgenerated()) @map("search_tsv")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+
+  @@id([tenantId, id])
+  @@index([tenantId, entityType], map: "idx_entities_tenant_type")
+  @@index([searchTsv], type: Gin, map: "idx_entities_tsv")
+  @@map("entities")
+}
+
+model EntityEdge {
+  id        String   @id
+  tenantId  String   @map("tenant_id")
+  fromId    String   @map("from_id")
+  fromType  String   @map("from_type")
+  toId      String   @map("to_id")
+  toType    String   @map("to_type")
+  edgeKind  String   @map("edge_kind")
+  weight    Float    @default(1.0)
+  metaJson  Json     @default("{}") @map("meta_json")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+
+  @@unique([tenantId, fromId, toId, edgeKind], map: "uq_entity_edges_tenant_from_to_kind")
+  @@index([tenantId, fromId, edgeKind], map: "idx_entity_edges_from")
+  @@index([tenantId, toId, edgeKind], map: "idx_entity_edges_to")
+  @@map("entity_edges")
+}
+
+model AclRule {
+  id             String @id
+  tenantId       String @map("tenant_id")
+  resourceType   String @map("resource_type")
+  resourceId     String @map("resource_id")
+  subjectType    String @map("subject_type")
+  subjectId      String @map("subject_id")
+  effect         String
+  conditionsJson Json   @default("{}") @map("conditions_json")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+
+  @@unique([tenantId, resourceType, resourceId, subjectType, subjectId, effect], map: "uq_acl_rules_tenant_resource_subject")
+  @@index([tenantId, subjectId], map: "idx_acl_rules_tenant_subject")
+  @@map("acl_rules")
+}
+
+model PacketTrace {
+  id                 String   @id
+  tenantId           String   @map("tenant_id")
+  packetId           String   @map("packet_id")
+  actorId            String   @map("actor_id")
+  inputJson          Json     @map("input_json")
+  retrievalTraceJson Json     @map("retrieval_trace_json")
+  policyTraceJson    Json     @map("policy_trace_json")
+  outputMetaJson     Json     @map("output_meta_json")
+  createdAt          DateTime @default(now()) @map("created_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+
+  @@map("packet_traces")
+}
+
+/// embedding column is Unsupported — all vector operations must use $queryRaw / $executeRaw
+model VectorRecord {
+  vectorId     String                       @id @map("vector_id")
+  tenantId     String                       @map("tenant_id")
+  sourceTable  String                       @map("source_table")
+  sourceId     String                       @map("source_id")
+  chunkText    String                       @map("chunk_text")
+  embedding    Unsupported("vector(1536)")?
+  metadataJson Json                         @default("{}") @map("metadata_json")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+
+  @@index([tenantId], map: "idx_vector_records_tenant")
+  @@index([tenantId, sourceTable, sourceId], map: "idx_vector_records_tenant_source")
+  @@map("vector_records")
+}
+
+model EventLog {
+  id             String   @id
+  tenantId       String   @map("tenant_id")
+  scopeType      String   @map("scope_type")
+  scopeId        String   @map("scope_id")
+  projectId      String?  @map("project_id")
+  workflowId     String?  @map("workflow_id")
+  entityId       String?  @map("entity_id")
+  eventType      String   @map("event_type")
+  actorId        String?  @map("actor_id")
+  agentId        String?  @map("agent_id")
+  sourceType     String?  @map("source_type")
+  sourceRef      String?  @map("source_ref")
+  payloadJson    Json     @default("{}") @map("payload_json")
+  provenanceJson Json     @default("{}") @map("provenance_json")
+  idempotencyKey String   @map("idempotency_key")
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  /// Generated tsvector over event_type + human-readable payload fields, so timeline
+  /// search is a GIN-indexed match instead of a payload_json::text full scan.
+  searchTsv Unsupported("tsvector")? @default(dbgenerated()) @map("search_tsv")
+
+  tenant         Tenant          @relation(fields: [tenantId], references: [id])
+  eventLinks     EventLink[]
+  projectionJobs ProjectionJob[]
+  evidenceState  EvidenceState[]
+
+  @@unique([tenantId, idempotencyKey])
+  @@index([tenantId, scopeType, scopeId, createdAt(sort: Desc)], map: "idx_event_log_tenant_scope_created")
+  @@index([tenantId, eventType, createdAt(sort: Desc)], map: "idx_event_log_tenant_event_type_created")
+  @@index([tenantId, agentId, createdAt(sort: Desc)], map: "idx_event_log_tenant_agent_created")
+  @@index([searchTsv], type: Gin, map: "idx_event_log_tsv")
+  @@map("event_log")
+}
+
+model EventLink {
+  id            String   @id
+  tenantId      String   @map("tenant_id")
+  eventId       String   @map("event_id")
+  linkType      String   @map("link_type")
+  targetRef     String   @map("target_ref")
+  linkedEventId String?  @map("linked_event_id")
+  metadataJson  Json     @default("{}") @map("metadata_json")
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  tenant   Tenant   @relation(fields: [tenantId], references: [id])
+  eventLog EventLog @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, eventId, linkType, targetRef])
+  @@index([tenantId, eventId, createdAt(sort: Desc)], map: "idx_event_links_tenant_event")
+  @@map("event_links")
+}
+
+model WorkingState {
+  tenantId      String   @map("tenant_id")
+  scopeType     String   @map("scope_type")
+  scopeId       String   @map("scope_id")
+  stateKey      String   @map("state_key")
+  stateValue    Json     @default("{}") @map("state_value")
+  version       BigInt   @default(1)
+  sourceEventId String?  @map("source_event_id")
+  updatedAt     DateTime @default(now()) @map("updated_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+
+  @@id([tenantId, scopeType, scopeId, stateKey])
+  @@index([tenantId, scopeType, scopeId, updatedAt(sort: Desc)], map: "idx_working_state_tenant_scope")
+  @@map("working_state")
+}
+
+model Convention {
+  id         String   @id
+  tenantId   String   @map("tenant_id")
+  scopeType  String   @map("scope_type")
+  scopeId    String   @map("scope_id")
+  projectId  String?  @map("project_id")
+  workflowId String?  @map("workflow_id")
+  entityId   String?  @map("entity_id")
+  category   String?
+  key        String
+  value      String
+  source     String
+  updatedAt  DateTime @default(now()) @updatedAt @map("updated_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+
+  @@unique([tenantId, scopeType, scopeId, key])
+  @@index([tenantId, scopeType, scopeId, category, updatedAt(sort: Desc)], map: "idx_conventions_tenant_scope_category")
+  @@map("conventions")
+}
+
+model Commitment {
+  id            String    @id
+  tenantId      String    @map("tenant_id")
+  scopeType     String    @map("scope_type")
+  scopeId       String    @map("scope_id")
+  projectId     String?   @map("project_id")
+  workflowId    String?   @map("workflow_id")
+  entityId      String?   @map("entity_id")
+  title         String
+  status        String    @default("open")
+  ownerId       String?   @map("owner_id")
+  dueAt         DateTime? @map("due_at")
+  sourceEventId String?   @map("source_event_id")
+  metadataJson  Json      @default("{}") @map("metadata_json")
+  createdAt     DateTime  @default(now()) @map("created_at")
+  updatedAt     DateTime  @default(now()) @updatedAt @map("updated_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+
+  @@index([tenantId, scopeType, scopeId, status, updatedAt(sort: Desc)], map: "idx_commitments_tenant_scope_status")
+  @@map("commitments")
+}
+
+model ProjectionJob {
+  id           String    @id
+  tenantId     String    @map("tenant_id")
+  eventId      String    @map("event_id")
+  status       String    @default("pending")
+  attemptCount Int       @default(0) @map("attempt_count")
+  lastError    String?   @map("last_error")
+  availableAt  DateTime  @default(now()) @map("available_at")
+  startedAt    DateTime? @map("started_at")
+  finishedAt   DateTime? @map("finished_at")
+  createdAt    DateTime  @default(now()) @map("created_at")
+  updatedAt    DateTime  @default(now()) @updatedAt @map("updated_at")
+
+  tenant   Tenant   @relation(fields: [tenantId], references: [id])
+  eventLog EventLog @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, eventId])
+  @@index([status, availableAt(sort: Asc), createdAt(sort: Asc)], map: "idx_projection_jobs_status_available")
+  @@index([tenantId, status, updatedAt(sort: Desc)], map: "idx_projection_jobs_tenant_status")
+  @@map("projection_jobs")
+}
+
+model EvidenceState {
+  tenantId  String   @map("tenant_id")
+  scopeType String   @map("scope_type")
+  scopeId   String   @map("scope_id")
+  eventId   String   @map("event_id")
+  linksJson Json     @default("[]") @map("links_json")
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at")
+
+  tenant   Tenant   @relation(fields: [tenantId], references: [id])
+  eventLog EventLog @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  @@id([tenantId, eventId])
+  @@index([tenantId, scopeType, scopeId, updatedAt(sort: Desc)], map: "idx_evidence_state_scope_updated")
+  @@map("evidence_state")
+}
+
+model User {
+  id              String    @id @default(uuid())
+  email           String    @unique
+  name            String?
+  avatarUrl       String?   @map("avatar_url")
+  status          String    @default("active")
+  emailVerifiedAt DateTime? @map("email_verified_at")
+  onboardingState Json?     @map("onboarding_state")
+  createdAt       DateTime  @default(now()) @map("created_at")
+  updatedAt       DateTime  @default(now()) @updatedAt @map("updated_at")
+
+  oauthAccounts           OAuthAccount[]
+  tenantMemberships       UserTenantMembership[]
+  passwordCredential      UserPassword?
+  passwordResetTokens     PasswordResetToken[]
+  emailVerificationTokens EmailVerificationToken[]
+  refreshTokens           RefreshToken[]
+  authorizationCodes      AuthorizationCode[]
+  sentInvites             TenantInvite[]           @relation("SentInvites")
+  hookTokens              HookToken[]
+
+  @@map("users")
+}
+
+model OAuthAccount {
+  id                String   @id @default(uuid())
+  userId            String   @map("user_id")
+  provider          String
+  providerAccountId String   @map("provider_account_id")
+  accessTokenEnc    String?  @map("access_token_enc")
+  refreshTokenEnc   String?  @map("refresh_token_enc")
+  createdAt         DateTime @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+  @@index([userId], map: "idx_oauth_accounts_user")
+  @@map("oauth_accounts")
+}
+
+model UserTenantMembership {
+  id        String   @id @default(uuid())
+  userId    String   @map("user_id")
+  tenantId  String   @map("tenant_id")
+  role      String   @default("owner")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, tenantId])
+  @@index([tenantId], map: "idx_user_tenant_memberships_tenant")
+  @@map("user_tenant_memberships")
+}
+
+model UserPassword {
+  id           String   @id @default(uuid())
+  userId       String   @unique @map("user_id")
+  passwordHash String   @map("password_hash")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @default(now()) @updatedAt @map("updated_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("user_passwords")
+}
+
+model PasswordResetToken {
+  id        String    @id @default(uuid())
+  userId    String    @map("user_id")
+  tokenHash String    @unique @map("token_hash")
+  expiresAt DateTime  @map("expires_at")
+  usedAt    DateTime? @map("used_at")
+  createdAt DateTime  @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("password_reset_tokens")
+}
+
+model EmailVerificationToken {
+  id        String    @id @default(uuid())
+  userId    String    @map("user_id")
+  tokenHash String    @unique @map("token_hash")
+  expiresAt DateTime  @map("expires_at")
+  usedAt    DateTime? @map("used_at")
+  createdAt DateTime  @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("email_verification_tokens")
+}
+
+model Subscription {
+  id               String    @id @default(uuid())
+  tenantId         String    @unique @map("tenant_id")
+  lsSubscriptionId String    @unique @map("ls_subscription_id")
+  lsCustomerId     String    @map("ls_customer_id")
+  productId        String    @map("product_id")
+  variantId        String    @map("variant_id")
+  status           String    @default("active")
+  currentPeriodEnd DateTime? @map("current_period_end")
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @default(now()) @updatedAt @map("updated_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@map("subscriptions")
+}
+
+model UsageRecord {
+  id             String    @id @default(uuid())
+  tenantId       String    @map("tenant_id")
+  periodStart    DateTime  @map("period_start")
+  periodEnd      DateTime  @map("period_end")
+  operationCount Int       @default(0) @map("operation_count")
+  reportedToLs   Boolean   @default(false) @map("reported_to_ls")
+  reportedAt     DateTime? @map("reported_at")
+  createdAt      DateTime  @default(now()) @map("created_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, periodStart])
+  @@index([tenantId, periodEnd], map: "idx_usage_records_tenant_period")
+  @@map("usage_records")
+}
+
+model RefreshToken {
+  id            String   @id @default(uuid())
+  userId        String   @map("user_id")
+  tenantId      String   @map("tenant_id")
+  // null for direct browser logins, set for OAuth-issued tokens.
+  oauthClientId String?  @map("oauth_client_id")
+  scopes        String[] @default([])
+  tokenHash     String    @unique @map("token_hash")
+  expiresAt     DateTime  @map("expires_at")
+  rotatedAt     DateTime? @map("rotated_at")
+  revokedAt     DateTime? @map("revoked_at")
+  createdAt     DateTime  @default(now()) @map("created_at")
+
+  user        User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  oauthClient OAuthClient? @relation(fields: [oauthClientId], references: [id], onDelete: Cascade)
+
+  @@index([oauthClientId], map: "idx_refresh_tokens_client")
+  @@map("refresh_tokens")
+}
+
+// Long-lived bearer tokens for the auto-capture bash hook. Distinct from the
+// OAuth + JWT + refresh stack used for interactive MCP clients: hook tokens
+// are opaque, hashed at rest, and only revoked when the user disconnects.
+model HookToken {
+  id               String    @id @default(uuid())
+  userId           String    @map("user_id")
+  tenantId         String    @map("tenant_id")
+  personalTenantId String?   @map("personal_tenant_id")
+  // First 12 chars of the raw token ("obh_xxxxxxxx") — displayed in the
+  // Connected Apps UI and audit logs. UNIQUE so collisions surface as 5xx.
+  tokenPrefix      String    @unique @map("token_prefix")
+  tokenHash        String    @unique @map("token_hash")
+  label            String
+  host             String
+  scopes           String[]  @default([])
+  createdAt        DateTime  @default(now()) @map("created_at")
+  revokedAt        DateTime?                  @map("revoked_at")
+  lastUsedAt       DateTime?                  @map("last_used_at")
+  lastUsedIp       String?                    @map("last_used_ip")
+  lastUsedUa       String?                    @map("last_used_ua")
+  callCount        Int       @default(0)     @map("call_count")
+
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+
+  @@unique([userId, tenantId, host], map: "uniq_hook_tokens_user_tenant_host")
+  @@index([userId, tenantId, revokedAt], map: "idx_hook_tokens_user_tenant_active")
+  @@map("hook_tokens")
+}
+
+model OAuthClient {
+  id              String   @id
+  name            String
+  redirectUris    String[] @map("redirect_uris")
+  scopes          String[] @default([])
+  registeredVia   String   @default("dcr") @map("registered_via")
+  softwareId      String?  @map("software_id")
+  softwareVersion String?  @map("software_version")
+  logoUri         String?  @map("logo_uri")
+  clientUri       String?  @map("client_uri")
+  createdAt       DateTime @default(now()) @map("created_at")
+  lastUsedAt      DateTime? @map("last_used_at")
+
+  authorizationCodes AuthorizationCode[]
+  refreshTokens      RefreshToken[]
+
+  @@map("oauth_clients")
+}
+
+model AuthorizationCode {
+  codeHash            String   @id @map("code_hash")
+  clientId            String   @map("client_id")
+  userId              String   @map("user_id")
+  tenantId            String   @map("tenant_id")
+  redirectUri         String   @map("redirect_uri")
+  scopes              String[] @default([])
+  codeChallenge       String   @map("code_challenge")
+  codeChallengeMethod String   @default("S256") @map("code_challenge_method")
+  expiresAt           DateTime @map("expires_at")
+  consumedAt          DateTime? @map("consumed_at")
+  createdAt           DateTime @default(now()) @map("created_at")
+
+  client OAuthClient @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  user   User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([clientId], map: "idx_authorization_codes_client")
+  @@index([userId], map: "idx_authorization_codes_user")
+  @@map("authorization_codes")
+}
+
+model TenantInvite {
+  id         String    @id @default(uuid())
+  tenantId   String    @map("tenant_id")
+  invitedBy  String    @map("invited_by")
+  email      String
+  role       String    @default("member")
+  tokenHash  String    @unique @map("token_hash")
+  expiresAt  DateTime  @map("expires_at")
+  acceptedAt DateTime? @map("accepted_at")
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  tenant  Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  inviter User   @relation("SentInvites", fields: [invitedBy], references: [id], onDelete: Cascade)
+
+  @@map("tenant_invites")
+}
+
+model KnowledgeFolder {
+  id              String   @id
+  tenantId        String   @map("tenant_id")
+  name            String
+  description     String?
+  folderKind      String   @default("docs") @map("folder_kind")
+  parentId        String?  @map("parent_id")
+  scopeType       String   @default("individual") @map("scope_type")
+  scopeId         String   @map("scope_id")
+  createdBy       String   @map("created_by")
+  sourceUrl       String?  @map("source_url")
+  sourceCommitSha String?  @map("source_commit_sha")
+  importedAt      DateTime? @map("imported_at")
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @default(now()) @updatedAt @map("updated_at")
+
+  tenant    Tenant            @relation(fields: [tenantId], references: [id])
+  parent    KnowledgeFolder?  @relation("FolderTree", fields: [parentId], references: [id], onDelete: Cascade)
+  children  KnowledgeFolder[] @relation("FolderTree")
+  artifacts Artifact[]
+
+  @@index([tenantId, folderKind, scopeType, scopeId], map: "idx_knowledge_folders_tenant")
+  @@index([parentId], map: "idx_knowledge_folders_parent")
+  @@map("knowledge_folders")
+}
+
+model DocumentUpload {
+  id               String   @id
+  tenantId         String   @map("tenant_id")
+  userId           String   @map("user_id")
+  originalName     String   @map("original_name")
+  mimeType         String   @map("mime_type")
+  sizeBytes        BigInt   @map("size_bytes")
+  storageKey       String   @map("storage_key")
+  status           String   @default("queued")
+  artifactId       String?  @map("artifact_id")
+  errorMessage     String?  @map("error_message")
+  extractText      Boolean  @default(true) @map("extract_text")
+  runLlmExtraction Boolean  @default(false) @map("run_llm_extraction")
+  createdAt        DateTime @default(now()) @map("created_at")
+  updatedAt        DateTime @default(now()) @updatedAt @map("updated_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+
+  @@index([tenantId, status, createdAt(sort: Desc)], map: "idx_document_uploads_tenant_status")
+  @@map("document_uploads")
+}
+
+model Connection {
+  id                    String   @id
+  tenantId              String   @map("tenant_id")
+  kind                  String
+  status                String   @default("active") // active | auth_error | disconnected
+  credentialsEncrypted  String   @map("credentials_encrypted")
+  externalWorkspaceId   String?  @map("external_workspace_id")
+  externalWorkspaceName String?  @map("external_workspace_name")
+  createdBy             String   @map("created_by")
+  createdAt             DateTime @default(now()) @map("created_at")
+  updatedAt             DateTime @default(now()) @updatedAt @map("updated_at")
+
+  tenant    Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  syncRoots SyncRoot[]
+  syncRuns  SyncRun[]
+
+  @@index([tenantId, kind], map: "idx_connections_tenant_kind")
+  @@index([kind, externalWorkspaceId], map: "idx_connections_kind_workspace")
+  @@map("connections")
+}
+
+model SyncRoot {
+  id           String    @id
+  tenantId     String    @map("tenant_id")
+  connectionId String    @map("connection_id")
+  externalId   String    @map("external_id")
+  title        String
+  rootType     String    @map("root_type") // page | database | repo | channel...
+  extractFacts Boolean   @default(false) @map("extract_facts")
+  folderId     String?   @map("folder_id")
+  lastSyncedAt DateTime? @map("last_synced_at")
+  deletedAt    DateTime? @map("deleted_at")
+  createdAt    DateTime  @default(now()) @map("created_at")
+
+  tenant     Tenant           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  connection Connection       @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+  documents  SyncedDocument[]
+  runs       SyncRun[]
+
+  @@unique([connectionId, externalId], map: "uq_sync_roots_connection_external")
+  @@index([tenantId], map: "idx_sync_roots_tenant")
+  @@map("sync_roots")
+}
+
+model SyncRun {
+  id           String    @id
+  tenantId     String    @map("tenant_id")
+  connectionId String    @map("connection_id")
+  syncRootId   String?   @map("sync_root_id")
+  kind         String // initial | webhook | reconcile | manual
+  status       String    @default("running") // running | done | failed
+  createdCount Int       @default(0) @map("created_count")
+  updatedCount Int       @default(0) @map("updated_count")
+  deletedCount Int       @default(0) @map("deleted_count")
+  skippedCount Int       @default(0) @map("skipped_count")
+  errorMessage String?   @map("error_message")
+  startedAt    DateTime  @default(now()) @map("started_at")
+  finishedAt   DateTime? @map("finished_at")
+
+  tenant     Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  connection Connection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+  syncRoot   SyncRoot?  @relation(fields: [syncRootId], references: [id], onDelete: SetNull)
+
+  @@index([tenantId, connectionId, startedAt(sort: Desc)], map: "idx_sync_runs_tenant_connection")
+  @@map("sync_runs")
+}
+
+model SyncedDocument {
+  id               String    @id
+  tenantId         String    @map("tenant_id")
+  syncRootId       String    @map("sync_root_id")
+  externalId       String    @map("external_id")
+  externalRevision String    @map("external_revision")
+  externalUrl      String?   @map("external_url")
+  artifactId       String    @map("artifact_id")
+  syncedAt         DateTime  @default(now()) @map("synced_at")
+  deletedAt        DateTime? @map("deleted_at")
+
+  tenant   Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  syncRoot SyncRoot @relation(fields: [syncRootId], references: [id], onDelete: Cascade)
+
+  @@unique([syncRootId, externalId], map: "uq_synced_documents_root_external")
+  @@index([tenantId, externalId], map: "idx_synced_documents_tenant_external")
+  @@map("synced_documents")
+}

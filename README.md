@@ -1,0 +1,458 @@
+# One Brain
+
+**A continuity operating layer for AI agents**
+
+One Brain is a remote MCP (Model Context Protocol) server that provides durable, typed memory for AI coding agents. It enables seamless work continuity across sessions, tools, and teams through policy-governed storage, hybrid retrieval, and multi-tenant isolation.
+
+## Why One Brain?
+
+AI agents lose context when sessions end. One Brain solves this by giving agents persistent memory that survives restarts, enables handoffs between agents or humans, and maintains strict access control for multi-tenant deployments.
+
+**Key capabilities:**
+- **17 MCP tools** for context retrieval, fact storage, decision tracking, task management, and handoff state
+- **Hybrid retrieval** combining lexical search, vector similarity (pgvector), and typed recency decay
+- **Multi-tenant JWT authentication** with scope-based access control (individual/team/org)
+- **LLM-powered ingestion** that extracts facts, decisions, and tasks from unstructured text
+- **Release-gated evaluation harness** ensuring retrieval quality before deployment
+- **Artifact storage** for skills, documents, and agent-specific data
+
+## Architecture
+
+```
+┌─────────────────────────────────────────────────────────┐
+│                     AI Agent Clients                     │
+│          (Cursor, Claude Code, MCP clients)             │
+└────────────────────┬────────────────────────────────────┘
+                     │ MCP stdio/HTTP
+                     ▼
+┌─────────────────────────────────────────────────────────┐
+│                   MCP Server (stdio/HTTP)               │
+│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐ │
+│  │   Context    │  │   Retrieval  │  │   Handoff    │ │
+│  │   Compiler   │  │   (Hybrid)   │  │   Protocol   │ │
+│  └──────────────┘  └──────────────┘  └──────────────┘ │
+└────────────────────┬────────────────────────────────────┘
+                     │
+                     ▼
+┌─────────────────────────────────────────────────────────┐
+│              Core Services & Packages                    │
+│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐ │
+│  │   Memory     │  │   Ingest     │  │   Policy     │ │
+│  │   Core       │  │   Service    │  │   Engine     │ │
+│  └──────────────┘  └──────────────┘  └──────────────┘ │
+│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐ │
+│  │  Embeddings  │  │   Storage    │  │   Billing    │ │
+│  │  (OpenAI/Det)│  │   (S3)       │  │  (LemonSqzy) │ │
+│  └──────────────┘  └──────────────┘  └──────────────┘ │
+└────────────────────┬────────────────────────────────────┘
+                     │
+                     ▼
+┌─────────────────────────────────────────────────────────┐
+│          PostgreSQL (pgvector) + Redis + S3             │
+└─────────────────────────────────────────────────────────┘
+```
+
+**Services:**
+- `mcp-server`: MCP stdio/HTTP transport with 17 tools
+- `platform-api`: REST API for web applications (NestJS)
+- `ingest-service`: Background ingestion and artifact indexing
+
+**Packages:**
+- `db`: Prisma schema and generated client
+- `contracts`: Zod schemas and TypeScript types
+- `memory-core`: Hybrid retrieval implementation
+- `context-compiler`: Context packet and handoff state generation
+- `policy-engine`: ACL enforcement and PII redaction
+- `auth-middleware`: JWT verification and scope validation
+- `embeddings`: OpenAI embeddings with deterministic fallback
+- `storage`: S3-compatible object storage abstraction
+- `billing`: Usage tracking and entitlement enforcement
+- `connectors`: External source integrations (Notion, GitHub, etc.)
+
+## Features
+
+### Memory Model
+
+| Type | Description | Table |
+|------|-------------|-------|
+| **Fact** | Key-value data with confidence, validity window, and linking | `facts` |
+| **Decision** | Decisions with rationale, alternatives, and status | `decisions` |
+| **Task** | Commitments with assignee, status, and due date | `commitments` |
+| **Convention** | Working norms (cascading: org → project → individual) | `conventions` |
+| **Event** | Append-only audit log of all operations | `event_logs` |
+| **Artifact** | Skills, docs, and data files in S3 storage | `artifacts` |
+
+### MCP Tools
+
+| Tool | Purpose |
+|------|---------|
+| `brain.context_packet` | Session-start context: scoped facts, decisions, tasks |
+| `brain.search` | Targeted hybrid retrieval (lexical + vector + recency) |
+| `brain.get_timeline` | Chronological event log for a scope |
+| `brain.upsert_fact` | Write a durable fact with metadata |
+| `brain.record_decision` | Write a decision with rationale |
+| `brain.record_task` | Write a task/commitment |
+| `brain.feedback` | Rate retrieval quality (1-5 scale) |
+| `brain.resume_state` | Session-start: open commitments + recent activity |
+| `brain.handoff_state` | Pre-handoff: minimal complete state |
+| `brain.state_diff` | Events between two state versions |
+| `brain.evidence_trace` | Provenance chain for a fact or decision |
+| `brain.capture_event` | Append-only event log entry |
+| `brain.get_conventions` | Working norms for a scope |
+| `brain.profile` | Zero-query actor profile |
+| `brain.fact_history` | Full mutation chain for a fact key |
+| `brain.ingest_text` | LLM extraction: markdown/text → facts/decisions/tasks |
+| `brain.artifact_list` | List brain artifacts (skills, docs, data) |
+| `brain.artifact_read` | Read artifact content from S3 |
+| `brain.skills_available` | List available skills for agents |
+
+### Retrieval Features
+
+- **Typed recency decay**: Different half-lives for tasks (7d), events (14d), facts (30d), decisions (60d)
+- **Conflict resolution**: Auto-merge similar facts, supersede outdated ones
+- **Validity windows**: Facts have `validUntil` timestamps, enforced in queries
+- **Memory tiers**: Session (24h auto-expire), user, org
+- **Fact linking**: Rich graph with `supersedes`, `extends`, `derives` relationships
+- **Category tagging**: Free-form domain categorization
+
+## Quick Start
+
+### Prerequisites
+
+- Node.js 22+
+- pnpm 9.15.4+
+- Docker and Docker Compose
+- PostgreSQL with pgvector extension
+
+### Installation
+
+```bash
+# Clone the repository
+git clone https://github.com/Paul-Taiwo/one_brain.git
+cd one_brain
+
+# Install dependencies
+pnpm install
+
+# Start PostgreSQL and Redis
+docker compose up -d
+
+# Copy environment variables
+cp .env.example .env
+
+# Run database migrations
+pnpm db:migrate:dev
+
+# Verify setup
+pnpm validate
+```
+
+### Configuration
+
+Edit `.env` with your settings:
+
+```bash
+# Database
+DATABASE_URL=postgresql://one_brain:one_brain@localhost:55432/one_brain
+
+# JWT authentication
+JWT_SECRET=your-secret-here  # Generate with: openssl rand -hex 32
+
+# Embeddings (deterministic or openai)
+EMBEDDING_PROVIDER=deterministic
+# OPENAI_API_KEY=sk-...  # Required if EMBEDDING_PROVIDER=openai
+
+# MCP stdio defaults (for local testing)
+MCP_DEFAULT_SUB=local-user
+MCP_DEFAULT_TENANT_ID=tenant-1
+MCP_DEFAULT_SCOPES=brain.read,brain.write
+
+# S3-compatible storage (optional, required for artifacts)
+# STORAGE_BUCKET=my-bucket
+# STORAGE_REGION=us-east-1
+# STORAGE_ACCESS_KEY_ID=...
+# STORAGE_SECRET_ACCESS_KEY=...
+```
+
+## Usage
+
+### As an MCP Server (stdio)
+
+The primary use case is running One Brain as an MCP server that AI agents connect to.
+
+**1. Configure your MCP client**
+
+For Cursor, add to your MCP settings:
+
+```json
+{
+  "mcpServers": {
+    "one_brain": {
+      "command": "pnpm",
+      "args": ["-C", "/path/to/one_brain", "mcp:stdio"],
+      "env": {
+        "DATABASE_URL": "postgresql://one_brain:one_brain@localhost:55432/one_brain",
+        "MCP_DEFAULT_SUB": "your-user-id",
+        "MCP_DEFAULT_TENANT_ID": "your-tenant-id",
+        "MCP_DEFAULT_SCOPES": "brain.read,brain.write"
+      }
+    }
+  }
+}
+```
+
+For Claude Code, add to `~/.config/claude/claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "one_brain": {
+      "command": "pnpm",
+      "args": ["-C", "/path/to/one_brain", "mcp:stdio"],
+      "env": {
+        "DATABASE_URL": "postgresql://one_brain:one_brain@localhost:55432/one_brain",
+        "MCP_DEFAULT_SUB": "your-user-id",
+        "MCP_DEFAULT_TENANT_ID": "your-tenant-id",
+        "MCP_DEFAULT_SCOPES": "brain.read,brain.write"
+      }
+    }
+  }
+}
+```
+
+**2. Start your MCP client**
+
+The client will automatically spawn the One Brain MCP server and communicate via stdio.
+
+**3. Use One Brain tools**
+
+Your agent can now use tools like:
+- `brain.context_packet` to load session context
+- `brain.search` to query memory
+- `brain.upsert_fact` to store information
+- `brain.record_decision` to track decisions
+- `brain.handoff_state` to prepare for handoffs
+
+### As an HTTP Server
+
+```bash
+# Start the platform API (REST endpoints)
+pnpm dev:platform-api
+```
+
+The API will be available at `http://localhost:3000` (configurable via `PORT`).
+
+### Running Tests
+
+```bash
+# All tests
+pnpm test
+
+# Specific package tests
+pnpm --filter @one-brain/mcp-server test
+pnpm --filter @one-brain/memory-core test
+
+# Evaluation harness (release gates)
+pnpm m3:eval
+```
+
+### Full Validation
+
+```bash
+# Run all checks: lint, typecheck, tests, migrations, eval gates
+pnpm validate
+```
+
+## Development
+
+### Project Structure
+
+```
+one_brain/
+├── services/
+│   ├── mcp-server/          # MCP stdio/HTTP server
+│   ├── platform-api/        # REST API (NestJS)
+│   └── ingest-service/      # Background ingestion
+├── packages/
+│   ├── db/                  # Prisma schema + client
+│   ├── contracts/           # Zod schemas + types
+│   ├── memory-core/         # Hybrid retrieval
+│   ├── context-compiler/    # Context compilation
+│   ├── policy-engine/       # ACL + PII redaction
+│   ├── auth-middleware/     # JWT verification
+│   ├── embeddings/          # OpenAI + deterministic
+│   ├── storage/             # S3 abstraction
+│   ├── billing/             # Usage tracking
+│   └── connectors/          # External integrations
+├── eval_harness/            # Release-gated evals
+├── infra/migrations/        # Raw SQL migrations
+└── docs/                    # Architecture + planning
+```
+
+### Available Scripts
+
+```bash
+pnpm build           # Build all packages
+pnpm lint            # Lint all packages
+pnpm typecheck       # Type check all packages
+pnpm test            # Run all tests
+pnpm validate        # Full validation pipeline
+pnpm mcp:stdio       # Run MCP server (stdio)
+pnpm dev:platform-api # Run platform API + ingest worker
+pnpm db:generate     # Generate Prisma client
+pnpm db:migrate:dev  # Run database migrations (dev)
+pnpm db:migrate      # Run database migrations (prod)
+pnpm m3:eval         # Run evaluation harness
+```
+
+### Embedding Providers
+
+One Brain supports two embedding providers:
+
+**Deterministic (default):**
+- Hash-based vectors, no external API
+- Consistent, fast, works offline
+- Perfect for development and testing
+
+**OpenAI:**
+- Uses OpenAI's embedding API
+- Higher quality semantic search
+- Requires `OPENAI_API_KEY`
+- Falls back to deterministic on failure
+
+Set `EMBEDDING_PROVIDER=openai` and provide `OPENAI_API_KEY` to use OpenAI embeddings.
+
+### Database Migrations
+
+Migrations are raw SQL files in `infra/migrations/`:
+
+```bash
+# Create a new migration
+# 1. Add files: infra/migrations/NNN_description.{up,down}.sql
+# 2. Apply it:
+pnpm db:migrate:dev
+
+# Production migrations
+pnpm db:migrate
+
+# Check migration status
+pnpm migration:check
+```
+
+### Evaluation Harness
+
+One Brain includes a release-gated evaluation harness that ensures retrieval quality meets thresholds before deployment.
+
+**Current gates:**
+- p95 retrieval latency ≤ 150ms
+- 0 scope leaks (tenant isolation)
+- 100% citation accuracy
+- 0 retrieval errors
+
+Run evaluations:
+
+```bash
+pnpm m3:eval
+```
+
+Artifacts are written to `eval_harness/artifacts/latest/`.
+
+## Deployment
+
+### Environment Variables (Production)
+
+Required:
+- `DATABASE_URL`: PostgreSQL connection string (must include pgvector)
+- `JWT_SECRET`: Strong secret for JWT signing (min 32 bytes)
+- `EMBEDDING_PROVIDER`: `deterministic` or `openai`
+- `OPENAI_API_KEY`: Required if using OpenAI embeddings
+
+Optional:
+- `PORT`: HTTP server port (default 3000, auto-set by Railway)
+- `ALLOWED_ORIGINS`: CORS origins (comma-separated)
+- `STORAGE_BUCKET`: S3 bucket for artifacts
+- `STORAGE_REGION`: S3 region
+- `STORAGE_ACCESS_KEY_ID`: S3 access key
+- `STORAGE_SECRET_ACCESS_KEY`: S3 secret key
+- `STORAGE_ENDPOINT`: Custom S3 endpoint (for R2, MinIO, etc.)
+- `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`: Google OAuth
+- `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`: GitHub OAuth
+- `LEMONSQUEEZY_API_KEY`: Billing integration
+- `LEMONSQUEEZY_WEBHOOK_SECRET`: Billing webhook verification
+
+### Railway Deployment
+
+One Brain deploys easily to Railway:
+
+1. Connect your GitHub repository
+2. Set environment variables in Railway dashboard
+3. Railway will automatically:
+   - Install dependencies
+   - Run migrations (`pnpm db:migrate`)
+   - Start the platform API
+
+See `docs/ops/railway-deployment.md` for detailed instructions.
+
+### Docker
+
+```bash
+# Start PostgreSQL and Redis
+docker compose up -d
+
+# Build and run One Brain services
+# (Add custom Dockerfile for production deployment)
+```
+
+## Roadmap
+
+### Implemented
+- ✅ 17 MCP tools with typed schemas
+- ✅ Hybrid retrieval (lexical + vector + recency)
+- ✅ Multi-tenant JWT authentication
+- ✅ Scope-based access control
+- ✅ LLM-powered ingestion
+- ✅ Artifact storage (skills, docs, data)
+- ✅ Release-gated evaluation harness
+- ✅ Auto-conflict resolution
+- ✅ Fact validity windows
+- ✅ Memory tiers (session/user/org)
+- ✅ Convention cascading
+- ✅ CI/CD pipeline
+
+### Planned
+- Outbound webhooks for event subscriptions
+- Passive ingestion connectors (GitHub, Notion, Drive)
+- Point-in-time queries (`asOf` parameter)
+- Multimodal ingestion (PDF, image, audio)
+- Graph traversal at query time
+- REST SDK for web clients
+- Performance optimizations (caching, read replicas)
+
+See `docs/planning/V2_IMPLEMENTATION_ROADMAP.md` for details.
+
+## Contributing
+
+Contributions are welcome! Please see [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
+
+## Security
+
+For security concerns, please see [SECURITY.md](SECURITY.md). Do not open public issues for vulnerabilities.
+
+## License
+
+MIT License. See [LICENSE](LICENSE) for details.
+
+Copyright (c) 2026 Paul Taiwo
+
+## Citation
+
+If you use One Brain in your research or project, please cite:
+
+```bibtex
+@software{taiwo2026onebrain,
+  author = {Taiwo, Paul},
+  title = {One Brain: A Continuity Operating Layer for AI Agents},
+  year = {2026},
+  url = {https://github.com/Paul-Taiwo/one_brain}
+}
+```

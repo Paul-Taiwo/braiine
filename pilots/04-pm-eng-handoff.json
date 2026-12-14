@@ -1,0 +1,10 @@
+{
+  "id": "pm-eng-handoff",
+  "name": "PM → Engineering Handoff",
+  "description": "A product manager uses an AI agent to write specs and record decisions. An engineer's agent picks up those decisions and open tasks without the PM needing to repeat context. Tests the org-level continuity claim.",
+  "tenantId": "pilot_pm_eng",
+  "actorId": "actor_engineer",
+  "defaultTask": "what has the PM decided about the onboarding flow and what is still open for engineering to resolve",
+  "scope": { "projectId": "proj_onboarding_redesign", "channels": ["product", "engineering"] },
+  "budget": { "maxTokens": 2500, "mode": "balanced" }
+}

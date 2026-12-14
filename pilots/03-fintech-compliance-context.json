@@ -1,0 +1,10 @@
+{
+  "id": "fintech-compliance-context",
+  "name": "Fintech Team — Compliance & Risk Context Across Agents",
+  "description": "A fintech engineering team where compliance rules, regulatory decisions, and risk flags need to survive agent switches. Tests that high-stakes facts (e.g. PCI-DSS constraints, KYC requirements) are always present in context.",
+  "tenantId": "pilot_fintech",
+  "actorId": "actor_fintech_eng",
+  "defaultTask": "what compliance constraints apply to the payments module and what decisions have been made about data handling",
+  "scope": { "projectId": "proj_payments_v2", "channels": ["fintech-eng"] },
+  "budget": { "maxTokens": 3000, "mode": "rich" }
+}

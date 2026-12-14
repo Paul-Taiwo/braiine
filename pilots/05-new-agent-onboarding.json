@@ -1,0 +1,10 @@
+{
+  "id": "new-agent-onboarding",
+  "name": "New Agent — Cold Start on Existing Project",
+  "description": "A brand new AI agent is pointed at an existing project with months of accumulated context. Tests that the agent gets a useful context packet on first use — facts, decisions, conventions — without any human re-explanation.",
+  "tenantId": "pilot_onboarding",
+  "actorId": "actor_new_agent",
+  "defaultTask": "I am a new agent joining this project. Give me everything I need to be productive: architecture decisions, open tasks, team conventions, and known constraints.",
+  "scope": { "projectId": "proj_existing_product", "channels": ["general"] },
+  "budget": { "maxTokens": 4000, "mode": "rich" }
+}

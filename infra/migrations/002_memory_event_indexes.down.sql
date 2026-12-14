@@ -1,0 +1,2 @@
+DROP INDEX IF EXISTS idx_memory_events_tenant_event_type_created_at;
+DROP INDEX IF EXISTS idx_memory_events_tenant_created_at;

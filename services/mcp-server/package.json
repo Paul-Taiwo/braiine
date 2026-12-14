@@ -1,0 +1,38 @@
+{
+  "name": "@one-brain/mcp-server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "src/index.ts",
+  "types": "src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "lint": "eslint src --ext .ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run --passWithNoTests",
+    "mcp:stdio": "tsx src/stdio.ts",
+    "mcp:http": "tsx watch src/http.ts",
+    "start": "tsx src/http.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "@one-brain/auth-middleware": "workspace:*",
+    "@one-brain/billing": "workspace:*",
+    "@one-brain/context-compiler": "workspace:*",
+    "@one-brain/contracts": "workspace:*",
+    "@one-brain/ingest-service": "workspace:*",
+    "@one-brain/memory-core": "workspace:*",
+    "@one-brain/policy-engine": "workspace:*",
+    "@one-brain/storage": "workspace:*",
+    "express": "^4.21.2",
+    "ioredis": "^5.3.2",
+    "tsx": "^4.19.3",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/express": "^4.17.23"
+  }
+}

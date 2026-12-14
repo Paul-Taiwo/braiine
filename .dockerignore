@@ -1,0 +1,14 @@
+**/node_modules
+**/dist
+**/.next
+**/.turbo
+**/*.log
+**/.env
+**/.env.*
+!**/.env.example
+**/.DS_Store
+.git
+.github
+**/coverage
+**/.vitest-cache
+**/tsconfig.tsbuildinfo
