@@ -1,0 +1,41 @@
+# Railway configuration for the OneBrain platform-api.
+#
+# Apply this file by setting the service "Root Directory" to "/" (repo root)
+# and pointing Railway's Config-as-Code at this path:
+#   services/platform-api/railway.toml
+#
+# Required env vars:
+#   DATABASE_URL    Postgres with the pgvector extension (shared with
+#                   mcp-server — reference ${{Postgres.DATABASE_URL}} when
+#                   using a sibling Railway Postgres service).
+#   JWT_SECRET      HS256 secret used to verify Bearer tokens. Should
+#                   match mcp-server so a single token works against both.
+#   ALLOWED_ORIGINS Comma-separated list of front-end origins for CORS,
+#                   e.g. https://one-brain-web.vercel.app
+#   PORT            Provided automatically by Railway.
+#
+# Optional:
+#   STORAGE_BUCKET, STORAGE_REGION, STORAGE_ENDPOINT — for artifact
+#   features. See .env.example.
+#   GOOGLE_CLIENT_ID / GITHUB_CLIENT_ID etc — OAuth providers.
+
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "services/platform-api/Dockerfile"
+
+[deploy]
+# Apply database migrations before traffic shifts to the new container.
+# `prisma migrate deploy` is idempotent (skips already-applied migrations)
+# and takes an advisory lock, so re-runs and concurrent deploys are safe.
+# A failure here aborts the deploy — the old container keeps serving.
+# platform-api owns the schema lifecycle; mcp-server does NOT run this.
+#
+# `-w` runs the script from the workspace root. The Dockerfile's WORKDIR
+# is /repo/services/platform-api whose package.json doesn't define
+# db:migrate (the root package.json does).
+preDeployCommand = "pnpm -w db:migrate"
+startCommand = "pnpm start"
+healthcheckPath = "/health"
+healthcheckTimeout = 120
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 5

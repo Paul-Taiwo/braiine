@@ -1,0 +1,26 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "declaration": true,
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "rootDir": ".",
+    "resolveJsonModule": true,
+    "types": ["node"],
+    "baseUrl": ".",
+    "paths": {
+      "@one-brain/contracts": ["packages/contracts/src/index.ts"],
+      "@one-brain/db": ["packages/db/src/index.ts"],
+      "@one-brain/auth-middleware": ["packages/auth-middleware/src/index.ts"],
+      "@one-brain/embeddings": ["packages/embeddings/src/index.ts"],
+      "@one-brain/mcp-server": ["services/mcp-server/src/index.ts"],
+      "@one-brain/memory-core": ["packages/memory-core/src/index.ts"],
+      "@one-brain/context-compiler": ["packages/context-compiler/src/index.ts"],
+      "@one-brain/ingest-service": ["services/ingest-service/src/index.ts"],
+      "@one-brain/policy-engine": ["packages/policy-engine/src/index.ts"]
+    }
+  }
+}

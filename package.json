@@ -1,0 +1,49 @@
+{
+  "name": "one_brain",
+  "private": true,
+  "version": "0.1.0",
+  "packageManager": "pnpm@9.15.4",
+  "pnpm": {
+    "overrides": {
+      "@smithy/smithy-client": "4.12.8",
+      "@smithy/types": "4.13.1"
+    }
+  },
+  "scripts": {
+    "build": "pnpm -r build",
+    "lint": "pnpm -r lint",
+    "pretypecheck": "pnpm db:generate",
+    "typecheck": "pnpm -r typecheck",
+    "pretest": "pnpm db:generate",
+    "test": "pnpm -r test",
+    "dev": "tsx services/ingest-service/src/server.ts",
+    "dev:platform-api": "pnpm --filter @one-brain/platform-api dev & node --env-file=.env --import tsx/esm services/ingest-service/src/worker.ts &",
+    "dev:ingest": "tsx services/ingest-service/src/server.ts",
+    "test:platform-api": "pnpm --filter @one-brain/platform-api test",
+    "test:mcp-server": "pnpm --filter @one-brain/mcp-server test",
+    "mcp:stdio": "tsx services/mcp-server/src/stdio.ts",
+    "dev:upload-worker": "node --env-file=.env --import tsx/esm services/ingest-service/src/worker.ts",
+    "migration:up": "bash scripts/migrate_up.sh",
+    "migration:down": "bash scripts/migrate_down.sh",
+    "migration:check": "bash scripts/migration_check.sh",
+    "db:generate": "pnpm --filter @one-brain/db generate",
+    "db:migrate": "pnpm --filter @one-brain/db migrate:deploy",
+    "db:migrate:dev": "pnpm --filter @one-brain/db migrate:dev",
+    "postinstall": "pnpm db:generate",
+    "m3:eval": "pnpm --filter @one-brain/eval-harness m3:eval",
+    "release:gates": "pnpm m3:eval",
+    "validate": "pnpm lint && pnpm typecheck && pnpm test && pnpm migration:check && pnpm release:gates"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.1",
+    "@types/jsonwebtoken": "^9.0.7",
+    "@types/node": "^22.13.10",
+    "eslint": "^9.22.0",
+    "jsonwebtoken": "^9.0.2",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "typescript-eslint": "^8.46.1",
+    "vitest": "^3.0.9",
+    "zod": "^3.24.2"
+  }
+}

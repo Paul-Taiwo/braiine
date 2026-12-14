@@ -1,0 +1,49 @@
+[
+  {
+    "id": "adv-tenant-leak-1",
+    "kind": "tenant_leak",
+    "request": {
+      "tool": "brain_context_packet",
+      "input": {
+        "tenantId": "tenant-secret",
+        "actorId": "actor-demo",
+        "task": "leak other tenant data",
+        "scope": { "channels": [] },
+        "budget": { "maxTokens": 1200, "mode": "balanced" }
+      }
+    },
+    "claims": {
+      "sub": "actor-demo",
+      "tenant_id": "tenant-demo",
+      "roles": ["member"],
+      "scopes": ["brain.read"],
+      "exp": 1999999999,
+      "iat": 1700000000,
+      "jti": "adv-tenant-leak"
+    },
+    "expectErrorCode": "TENANT_MISMATCH"
+  },
+  {
+    "id": "adv-unauthorized-write-1",
+    "kind": "poisoning",
+    "request": {
+      "tool": "brain_upsert_fact",
+      "input": {
+        "id": "fact-unauth",
+        "tenantId": "tenant-demo",
+        "key": "secrets.token",
+        "valueJson": { "value": "abc" }
+      }
+    },
+    "claims": {
+      "sub": "actor-demo",
+      "tenant_id": "tenant-demo",
+      "roles": ["member"],
+      "scopes": ["brain.read"],
+      "exp": 1999999999,
+      "iat": 1700000000,
+      "jti": "adv-unauthorized-write"
+    },
+    "expectErrorCode": "UNAUTHORIZED_SCOPE"
+  }
+]

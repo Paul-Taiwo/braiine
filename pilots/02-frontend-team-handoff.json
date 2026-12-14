@@ -1,0 +1,10 @@
+{
+  "id": "frontend-team-handoff",
+  "name": "Frontend Team — Agent Handoff Between Engineers",
+  "description": "Two frontend engineers using different AI agents (one uses Copilot, one uses Claude). Tests that decisions and conventions written by Engineer A's agent are visible to Engineer B's agent without a stand-up.",
+  "tenantId": "pilot_fe_team",
+  "actorId": "actor_engineer_b",
+  "defaultTask": "review what the team has decided on component architecture and what tasks are still open",
+  "scope": { "projectId": "proj_fe_design_system", "channels": ["fe-team"] },
+  "budget": { "maxTokens": 3000, "mode": "balanced" }
+}

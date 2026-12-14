@@ -1,0 +1,18 @@
+node_modules
+dist
+.env
+.env.local
+coverage
+*.log
+__pycache__
+.pytest_cache
+.venv
+eval_harness/artifacts/
+scripts/node_modules/
+
+# macOS
+.DS_Store
+**/.DS_Store
+
+# Stray npm lockfile (this repo uses pnpm)
+package-lock.json

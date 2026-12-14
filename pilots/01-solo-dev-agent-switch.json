@@ -1,0 +1,10 @@
+{
+  "id": "solo-dev-agent-switch",
+  "name": "Solo Dev — Switching from Cursor to Claude",
+  "description": "A solo developer who uses Cursor for implementation and Claude for architecture review. Tests that context written by one agent is available to the other without re-explanation.",
+  "tenantId": "pilot_solo_dev",
+  "actorId": "actor_solo_dev",
+  "defaultTask": "pick up where I left off — review current architecture decisions and open tasks",
+  "scope": { "projectId": "proj_solo_dev_main", "channels": ["solo-dev"] },
+  "budget": { "maxTokens": 2000, "mode": "balanced" }
+}

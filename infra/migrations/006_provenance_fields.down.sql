@@ -1,0 +1,8 @@
+ALTER TABLE facts DROP COLUMN IF EXISTS stored_by;
+ALTER TABLE facts DROP COLUMN IF EXISTS session_ref;
+
+ALTER TABLE decisions DROP COLUMN IF EXISTS stored_by;
+ALTER TABLE decisions DROP COLUMN IF EXISTS session_ref;
+
+ALTER TABLE tasks DROP COLUMN IF EXISTS stored_by;
+ALTER TABLE tasks DROP COLUMN IF EXISTS session_ref;
