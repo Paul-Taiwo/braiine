@@ -13,6 +13,7 @@ import type {
 
 import {
   lexicalScore,
+  relevanceScore,
   typedRecencyScore,
   provenanceScore,
   dedupeHits,
@@ -211,17 +212,15 @@ export async function hybridRetrieve(input: SearchInput, denials: EventResourceD
 
   for (const hit of structuredHits) {
     if (!allowed(hit)) continue;
-    const key = `${hit.type}:${hit.id}`;
-    const structured = lexicalScore(hit.text, input.query);
-    const recency = typedRecencyScore(hit.updatedAt, hit.type);
-    const provenance = provenanceScore(hit.citation, hit.source);
     const confidence = Math.max(0, Math.min(1, hit.confidence));
-    const score = structured * 2 + recency * 0.6 + provenance * 0.4 + confidence * 0.5;
-
-    merged.set(key, {
+    merged.set(`${hit.type}:${hit.id}`, {
       id: hit.id, type: hit.type, text: hit.text, citation: hit.citation,
-      score, source: hit.source, confidence,
-      components: { structured, vector: 0, recency, provenance, confidence },
+      score: 0, source: hit.source, confidence,
+      components: {
+        structured: lexicalScore(hit.text, input.query), vector: 0,
+        recency: typedRecencyScore(hit.updatedAt, hit.type),
+        provenance: provenanceScore(hit.citation, hit.source), confidence
+      },
       metadata: hit.metadata
     });
   }
@@ -233,51 +232,43 @@ export async function hybridRetrieve(input: SearchInput, denials: EventResourceD
 
     if (existing) {
       existing.components.vector = Math.max(existing.components.vector, hit.similarity);
-      existing.score += hit.similarity * 1.4;
       if (!existing.text && hit.text) existing.text = hit.text;
       continue;
     }
 
-    const recency = typedRecencyScore(
-      typeof hit.metadata.updatedAt === "string" ? hit.metadata.updatedAt : undefined,
-      hit.type
-    );
-    const provenance = provenanceScore(hit.citation, String(hit.metadata.sourceRef ?? "unknown"));
     const confidence = Number(hit.metadata.confidence ?? 0.7);
-    const structured = lexicalScore(hit.text, input.query);
-    const score = structured * 0.8 + hit.similarity * 1.4 + recency * 0.5 + provenance * 0.4 + confidence * 0.4;
-
     merged.set(key, {
       id: hit.id, type: hit.type, text: hit.text, citation: hit.citation,
-      score, source: String(hit.metadata.sourceRef ?? "vector_records"), confidence,
-      components: { structured, vector: hit.similarity, recency, provenance, confidence },
+      score: 0, source: String(hit.metadata.sourceRef ?? "vector_records"), confidence,
+      components: {
+        structured: lexicalScore(hit.text, input.query), vector: hit.similarity,
+        recency: typedRecencyScore(
+          typeof hit.metadata.updatedAt === "string" ? hit.metadata.updatedAt : undefined,
+          hit.type
+        ),
+        provenance: provenanceScore(hit.citation, String(hit.metadata.sourceRef ?? "unknown")), confidence
+      },
       metadata: hit.metadata
     });
   }
 
-  // BM25 boost: if a hit also ranks in BM25, boost its score. Normalize by the actual
-  // max rank (ts_rank values are ≪ 1) rather than flooring the divisor at 1.
-  const maxBm25 = bm25Hits.length ? Math.max(...bm25Hits.map((h) => h.rank)) : 1;
   for (const bm25 of bm25Hits) {
     if (!allowed(bm25)) continue;
     const key = `${bm25.type}:${bm25.id}`;
-    const existing = merged.get(key);
-    const bm25Boost = (bm25.rank / (maxBm25 || 1)) * 0.6;
-    if (existing) {
-      existing.score += bm25Boost;
-    } else {
-      merged.set(key, {
-        id: bm25.id, type: bm25.type, text: bm25.text, citation: bm25.citation,
-        score: bm25Boost,
-        source: "bm25",
-        confidence: 0.5,
-        components: { structured: 0, vector: 0, recency: 0, provenance: 0, confidence: 0.5 },
-        metadata: bm25.metadata
-      });
-    }
+    if (merged.has(key)) continue;
+    merged.set(key, {
+      id: bm25.id, type: bm25.type, text: bm25.text, citation: bm25.citation,
+      score: 0, source: "bm25", confidence: 0.5,
+      components: { structured: lexicalScore(bm25.text, input.query), vector: 0, recency: 0, provenance: 0, confidence: 0.5 },
+      metadata: bm25.metadata
+    });
   }
 
-  const ranked = dedupeHits([...merged.values()].sort((a, b) => b.score - a.score));
+  const strongestVector = Math.max(0, ...[...merged.values()].map((hit) => hit.components.vector));
+  for (const hit of merged.values()) hit.score = relevanceScore(hit.components, strongestVector);
+
+  const ranked = dedupeHits([...merged.values()].sort((a, b) =>
+    b.score - a.score || b.components.recency - a.components.recency));
   const top = ranked.slice(0, input.limit);
 
   // Graph traversal expansion: follow edges from top hits to find related nodes
@@ -321,14 +312,6 @@ export async function hybridRetrieve(input: SearchInput, denials: EventResourceD
         }
       }
     }
-  }
-
-  const strongestVectorOnly = ranked.find(
-    (hit) => hit.components.vector >= 0.35 && hit.components.structured < 0.5 && !top.some((e) => e.id === hit.id && e.type === hit.type)
-  );
-  if (strongestVectorOnly && top.length > 0) {
-    top[top.length - 1] = strongestVectorOnly;
-    top.sort((a, b) => b.score - a.score);
   }
 
   return top;
