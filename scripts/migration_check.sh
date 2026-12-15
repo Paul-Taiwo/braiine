@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-: "${DATABASE_URL:=postgresql://one_brain:one_brain@localhost:55432/one_brain}"
+export DATABASE_URL="${DATABASE_URL:-postgresql://one_brain:one_brain@localhost:55432/one_brain}"
 
 # Prisma is the single source of truth. Apply the chain, then assert the ledger
 # has no pending/failed migrations. `migrate status` exits non-zero on drift,

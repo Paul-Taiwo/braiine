@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-: "${DATABASE_URL:=postgresql://one_brain:one_brain@localhost:55432/one_brain}"
+export DATABASE_URL="${DATABASE_URL:-postgresql://one_brain:one_brain@localhost:55432/one_brain}"
 
 # The root test command prepares one schema for its sequential workspace suite.
 # Individual package tests still run this script normally when launched alone.

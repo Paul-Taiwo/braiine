@@ -410,6 +410,44 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     }
   },
   {
+    name: "brain_state_diff",
+    description:
+      "Lists what changed in a scope between two state versions, oldest first. Pass a stateVersion from brain_resume_state, a visible event id, or none/latest. Results come 50 at a time: when hasMore is true, pass nextFromVersion back as fromVersion.",
+    annotations: READ_ONLY,
+    inputSchema: {
+      type: "object",
+      required: ["fromVersion", "toVersion"],
+      properties: {
+        tenantId: { type: "string" },
+        actorId: { type: "string" },
+        scope: { type: "object", additionalProperties: true },
+        fromVersion: { type: "string" },
+        toVersion: { type: "string" },
+        profile: { type: "string", enum: ["standard", "deep", "audit", "handoff"] }
+      },
+      additionalProperties: true
+    }
+  },
+  {
+    name: "brain_capture_event",
+    description:
+      "Appends a one-line observation to the event log when it is not a decision, fact or task. Link it to a trace by passing provenance.evidenceLinks with targetRef trace://<traceId>. Pass provenance.idempotencyKey to make retries safe.",
+    annotations: APPEND_WRITE,
+    inputSchema: {
+      type: "object",
+      required: ["eventType"],
+      properties: {
+        tenantId: { type: "string" },
+        actorId: { type: "string" },
+        scope: WRITE_SCOPE_SCHEMA,
+        eventType: { type: "string" },
+        payload: { type: "object", additionalProperties: true },
+        provenance: { type: "object", additionalProperties: true }
+      },
+      additionalProperties: true
+    }
+  },
+  {
     name: "brain_ingest_text",
     description:
       "Ingests free-form text (notes, transcripts) and lets the LLM extractor turn it into facts/decisions/tasks/conventions. Use when the user shares unstructured content they want remembered.",
@@ -513,6 +551,46 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
         depth: { type: "integer", minimum: 1, maximum: 4 },
         edgeKinds: { type: "array", items: { type: "string" } },
         limit: { type: "integer", minimum: 1, maximum: 50 }
+      },
+      additionalProperties: true
+    }
+  },
+  {
+    name: "brain_upsert_entity",
+    description:
+      "Creates or updates a code entity (file, function, PR, ADR, package or service) by id, so brain_graph_search can reach it. Link entities with brain_upsert_edge.",
+    annotations: IDEMPOTENT_WRITE,
+    inputSchema: {
+      type: "object",
+      required: ["id", "entityType", "name"],
+      properties: {
+        tenantId: { type: "string" },
+        scope: WRITE_SCOPE_SCHEMA,
+        id: { type: "string" },
+        entityType: { type: "string", enum: ["file", "function", "pr", "adr", "package", "service"] },
+        name: { type: "string" },
+        attrs: { type: "object", additionalProperties: true }
+      },
+      additionalProperties: true
+    }
+  },
+  {
+    name: "brain_upsert_edge",
+    description:
+      "Creates or updates a directed edge between two entities, such as a file that imports another. One edge exists per from, to and edgeKind; writing it again updates its weight and meta.",
+    annotations: IDEMPOTENT_WRITE,
+    inputSchema: {
+      type: "object",
+      required: ["fromId", "fromType", "toId", "toType", "edgeKind"],
+      properties: {
+        tenantId: { type: "string" },
+        fromId: { type: "string" },
+        fromType: { type: "string" },
+        toId: { type: "string" },
+        toType: { type: "string" },
+        edgeKind: { type: "string" },
+        weight: { type: "number", minimum: 0, maximum: 1 },
+        meta: { type: "object", additionalProperties: true }
       },
       additionalProperties: true
     }
