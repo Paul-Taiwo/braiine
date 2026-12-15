@@ -62,12 +62,33 @@ export type RetrievalHit = {
   metadata: Record<string, unknown>;
 };
 
+const COMMON_WORDS = new Set([
+  "a", "about", "after", "again", "all", "also", "an", "and", "any", "are", "as", "at", "be", "because", "been", "before",
+  "being", "between", "both", "but", "by", "can", "could", "did", "do", "does", "during", "each", "few", "for", "from",
+  "get", "gets", "got", "had", "has", "have", "how", "i", "if", "in", "into", "is", "it", "its", "just", "me", "more",
+  "most", "my", "no", "not", "now", "of", "on", "only", "or", "other", "our", "out", "over", "own", "same", "should",
+  "so", "some", "such", "than", "that", "the", "their", "them", "then", "there", "these", "they", "this", "to", "too",
+  "under", "up", "us", "very", "was", "we", "were", "what", "when", "where", "which", "who", "whom", "why", "will",
+  "with", "would", "you", "your"
+]);
+
 export function lexicalScore(text: string, query: string): number {
   const textTokens = new Set(tokenize(text));
-  const queryTokens = tokenize(query);
+  const queryTokens = tokenize(query).filter((token) => !COMMON_WORDS.has(token));
   if (queryTokens.length === 0) return 0;
   const overlap = queryTokens.filter((token) => textTokens.has(token)).length;
   return overlap / queryTokens.length;
+}
+
+const WORD_MATCH_WEIGHT = 0.5;
+const RECENCY_TIEBREAK_WEIGHT = 0.1;
+
+export function relevanceScore(
+  components: { structured: number; vector: number; recency: number },
+  strongestVector: number
+): number {
+  const meaning = strongestVector > 0 ? Math.max(components.vector, 0) / strongestVector : 0;
+  return (meaning + components.structured * WORD_MATCH_WEIGHT) * (1 + components.recency * RECENCY_TIEBREAK_WEIGHT);
 }
 
 function toTimestamp(value?: string): number | null {
