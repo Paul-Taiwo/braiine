@@ -1,4 +1,5 @@
 import { ApiTags, ApiOperation, ApiBearerAuth, ApiResponse } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
 import { BadRequestException, Controller, Get, Param, Post, Body, Req, Res, Headers, UnauthorizedException, UseGuards } from '@nestjs/common';
 import { JwtAuthGuard } from './guards/jwt-auth.guard.js';
 import type { Request, Response } from 'express';
@@ -48,18 +49,23 @@ export class AuthController {
       secure: isProd,
       sameSite,
       maxAge: 30 * 24 * 60 * 60 * 1000,
-      path: '/auth/refresh',
+      path: '/auth',
     });
+    // Retire the old cookie path so /auth/refresh cannot receive two values
+    // with the same name after an existing browser session rotates.
+    res.clearCookie('refresh_token', { path: '/auth/refresh' });
   }
 
   private clearAuthCookies(res: Response) {
     res.clearCookie('session', { path: '/' });
+    res.clearCookie('refresh_token', { path: '/auth' });
     res.clearCookie('refresh_token', { path: '/auth/refresh' });
   }
 
   @ApiOperation({ summary: 'Start OAuth flow', description: 'Returns a redirect URL to the OAuth provider (google | github)' })
   @ApiResponse({ status: 200, description: '{ url: string }' })
   @Post('oauth/:provider/start')
+  @Throttle({ default: { ttl: 60000, limit: 10 } })
   oauthStart(
     @Param('provider') provider: 'google' | 'github',
     @Body('redirectUri') redirectUri: string,
@@ -144,8 +150,8 @@ export class AuthController {
     return { accessToken };
   }
 
-  @ApiOperation({ summary: 'Logout', description: 'Revokes refresh token and clears auth cookies' })
-  @Post('logout')
+  @ApiOperation({ summary: 'Logout', description: 'Revokes the login session and clears auth cookies' })
+  @Post(['logout', 'refresh/logout'])
   async logout(
     @Req() req: Request & { cookies?: Record<string, string> },
     @Res({ passthrough: true }) res: Response,
@@ -154,6 +160,11 @@ export class AuthController {
     if (rawRefreshToken) {
       await this.authService.revokeRefreshToken(rawRefreshToken);
     }
+    const authorizationHeader = req.headers.authorization;
+    const bearerToken = typeof authorizationHeader === 'string' && authorizationHeader.startsWith('Bearer ')
+      ? authorizationHeader.slice('Bearer '.length).trim()
+      : undefined;
+    await this.authService.revokeAccessSession(req.cookies?.session ?? bearerToken);
     this.clearAuthCookies(res);
     return { ok: true };
   }
@@ -200,6 +211,7 @@ export class AuthController {
   @ApiResponse({ status: 201, description: '{ ok: true, userId: string }' })
   @ApiResponse({ status: 409, description: 'EMAIL_EXISTS — account already exists with this email' })
   @Post('register')
+  @Throttle({ default: { ttl: 60000, limit: 10 } })
   async register(@Body() dto: RegisterDto) {
     const { userId } = await this.authService.register(dto.email, dto.password, dto.name);
     return { ok: true, userId };
@@ -215,6 +227,7 @@ export class AuthController {
 
   @ApiOperation({ summary: 'Resend verification email', description: 'Throttled at 3/hour per email. Always returns 200 to prevent enumeration.' })
   @Post('email/verify/resend')
+  @Throttle({ default: { ttl: 60000, limit: 10 } })
   async resendVerification(@Body() dto: ResendVerificationDto) {
     await this.authService.resendVerification(dto.email);
     return { ok: true };
@@ -226,6 +239,7 @@ export class AuthController {
   @ApiResponse({ status: 403, description: 'Email not verified' })
   @ApiResponse({ status: 429, description: 'Too many failed attempts' })
   @Post('login')
+  @Throttle({ default: { ttl: 60000, limit: 10 } })
   async login(@Body() dto: LoginDto, @Req() req: RequestWithAuthContext, @Res({ passthrough: true }) res: Response) {
     const ip = req.ip ?? 'unknown';
     const { accessToken, refreshToken } = await this.authService.login(dto.email, dto.password, ip, dto.preferredTenantId);
@@ -235,6 +249,7 @@ export class AuthController {
 
   @ApiOperation({ summary: 'Accept team invite', description: 'Consumes invite token. Auto-joins if user exists, creates account if not. Issues JWT on success.' })
   @Post('invite/accept')
+  @Throttle({ default: { ttl: 60000, limit: 10 } })
   async acceptInvite(
     @Body() dto: AcceptInviteDto,
     @Res({ passthrough: true }) res: Response,
@@ -268,6 +283,7 @@ export class AuthController {
 
   @ApiOperation({ summary: 'Forgot password', description: 'Sends reset email. Always returns 200 — no enumeration.' })
   @Post('password/forgot')
+  @Throttle({ default: { ttl: 60000, limit: 10 } })
   async forgotPassword(@Body() dto: ForgotPasswordDto) {
     await this.authService.forgotPassword(dto.email);
     return { ok: true };
@@ -275,6 +291,7 @@ export class AuthController {
 
   @ApiOperation({ summary: 'Reset password', description: 'Consumes reset token (1hr TTL, single-use) and sets new password.' })
   @Post('password/reset')
+  @Throttle({ default: { ttl: 60000, limit: 10 } })
   async resetPassword(@Body() dto: ResetPasswordDto) {
     await this.authService.resetPassword(dto.token, dto.newPassword);
     return { ok: true };

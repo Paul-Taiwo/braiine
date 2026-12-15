@@ -1,29 +1,35 @@
 import { prisma } from "@one-brain/ingest-service";
 import type { Claims } from "@one-brain/contracts";
 
-const CACHE_TTL_MS = 60_000;
-const cache = new Map<string, { orgTenantIds: string[]; expiresAt: number }>();
+const httpAccess = Symbol("httpAccess");
+type Membership = { tenantId: string; role: string; isPersonal: boolean };
+type BoundClaims = Claims & { [httpAccess]?: readonly Membership[] };
 
-// Org knowledge trickles down: reads span the session workspace, the personal
-// workspace, and every org the user is a member of.
-export async function accessibleTenantIds(claims: Claims): Promise<string[]> {
-  const now = Date.now();
-  const cached = cache.get(claims.sub);
-  let orgTenantIds = cached && cached.expiresAt > now ? cached.orgTenantIds : null;
+export function bindHttpAccess(claims: Claims, memberships: readonly Membership[]): Claims {
+  Object.defineProperty(claims, httpAccess, { value: memberships });
+  return claims;
+}
 
-  if (!orgTenantIds) {
-    const memberships = await prisma.userTenantMembership.findMany({
-      where: { userId: claims.sub },
-      select: { tenantId: true }
-    });
-    orgTenantIds = memberships.map((m) => m.tenantId);
-    cache.set(claims.sub, { orgTenantIds, expiresAt: now + CACHE_TTL_MS });
+export function httpAccessRole(claims: Claims, tenantId: string): string | undefined {
+  return (claims as BoundClaims)[httpAccess]?.find((row) => row.tenantId === tenantId)?.role;
+}
+
+export async function accessibleTenantIds(claims: Claims,
+  db: Pick<typeof prisma, "userTenantMembership" | "user"> = prisma): Promise<string[]> {
+  const bound = (claims as BoundClaims)[httpAccess];
+  if (bound) return bound.map((membership) => membership.tenantId);
+  const memberships = await db.userTenantMembership.findMany({
+    where: { userId: claims.sub },
+    select: { tenantId: true }
+  });
+  if (memberships.length > 0) {
+    const ids = memberships.map((membership) => membership.tenantId);
+    return ids.includes(claims.tenant_id) ? ids : [];
   }
 
-  const ids = new Set<string>([claims.tenant_id]);
-  if (claims.personal_tenant_id) ids.add(claims.personal_tenant_id);
-  for (const id of orgTenantIds) ids.add(id);
-  return [...ids];
+  const user = await db.user.findUnique({ where: { id: claims.sub }, select: { id: true } });
+  if (user) return [];
+  return [...new Set([claims.tenant_id, claims.personal_tenant_id].filter((id): id is string => !!id))];
 }
 
 export async function additionalReadTenantIds(claims: Claims, primaryTenantId: string): Promise<string[] | undefined> {
@@ -35,8 +41,4 @@ export async function additionalReadTenantIds(claims: Claims, primaryTenantId: s
 export async function isMemberOfTenant(claims: Claims, tenantId: string): Promise<boolean> {
   const all = await accessibleTenantIds(claims);
   return all.includes(tenantId);
-}
-
-export function clearAccessCache(): void {
-  cache.clear();
 }

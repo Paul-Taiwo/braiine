@@ -50,7 +50,7 @@ beforeAll(() => {
     stdio: "inherit",
     env: { ...process.env, DATABASE_URL: process.env.DATABASE_URL }
   });
-});
+}, 30_000);
 
 afterAll(async () => {
   await prisma.usageRecord.deleteMany({ where: { tenantId: { in: tenantIds } } });

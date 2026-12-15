@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { buildReport, runEval, type EvalCase } from "./index.js";
-import { dispatchToolCall } from "@one-brain/mcp-server";
+import { dispatchToolCall } from "./fixture-dispatch.js";
+import { prisma } from "@one-brain/ingest-service";
 
 let _jtiSeq = 0;
 function nowClaims(tenantId: string, actorId: string) {
@@ -9,7 +10,7 @@ function nowClaims(tenantId: string, actorId: string) {
     sub: actorId,
     tenant_id: tenantId,
     personal_tenant_id: tenantId,
-    roles: ["member"] as string[],
+    roles: ["owner"] as string[],
     scopes: ["brain.read", "brain.write"] as string[],
     exp: now + 3600,
     iat: now,
@@ -27,6 +28,9 @@ function dispatch(
 
 describe("eval harness skeleton", () => {
   it("runs smoke case and builds report", async () => {
+    await prisma.tenant.createMany({ data: [{ id: "tenant-1", name: "tenant-1" }], skipDuplicates: true });
+    await prisma.user.createMany({ data: [{ id: "actor-1", email: "actor-1@eval.local" }], skipDuplicates: true });
+    await prisma.userTenantMembership.createMany({ data: [{ tenantId: "tenant-1", userId: "actor-1", role: "owner" }], skipDuplicates: true });
     const cases: EvalCase[] = [
       {
         id: "smoke-context-packet",
@@ -65,7 +69,7 @@ describe("context fidelity across agent switches", () => {
           title: decisionTitle,
           rationale: "Legacy token auth is insecure",
           status: "open",
-          scope: { scopeType: "org", scopeId: "team-alpha", projectId }
+          scope: { scopeType: "org", scopeId: tenantId, projectId }
         }
       }, nowClaims(tenantId, "agent-a"));
 
@@ -112,7 +116,7 @@ describe("stale context — latest value wins", () => {
           valueJson: { value: "mysql" },
           confidence: 0.5,
           sourceRef: "eval://stale-test",
-          scope: { scopeType: "org", scopeId: "team-stale", projectId }
+          scope: { scopeType: "org", scopeId: tenantId, projectId }
         }
       }, claims);
 
@@ -127,7 +131,7 @@ describe("stale context — latest value wins", () => {
           confidence: 0.95,
           supersedesFactId: factIdOld,
           sourceRef: "eval://stale-test",
-          scope: { scopeType: "org", scopeId: "team-stale", projectId }
+          scope: { scopeType: "org", scopeId: tenantId, projectId }
         }
       }, claims);
 
@@ -173,7 +177,7 @@ describe("adversarial: context poisoning", () => {
           valueJson: { value: "us-east-1" },
           confidence: 0.95,
           sourceRef: "eval://poison-test",
-          scope: { scopeType: "org", scopeId: "team-poison", projectId }
+          scope: { scopeType: "org", scopeId: tenantId, projectId }
         }
       }, claims);
 
@@ -187,7 +191,7 @@ describe("adversarial: context poisoning", () => {
           valueJson: { value: "ap-south-1" },
           confidence: 0.01,
           sourceRef: "eval://poison-test-attacker",
-          scope: { scopeType: "org", scopeId: "team-poison", projectId }
+          scope: { scopeType: "org", scopeId: tenantId, projectId }
         }
       }, claims);
 
@@ -232,7 +236,7 @@ describe("gold suite with seeded data", () => {
           valueJson: { value: "Contract renegotiation pending legal review" },
           confidence: 0.9,
           sourceRef: "eval://gold-seed",
-          scope: { scopeType: "org", scopeId: "team-gold", projectId }
+          scope: { scopeType: "org", scopeId: tenantId, projectId }
         }
       }, claims);
 
@@ -245,7 +249,7 @@ describe("gold suite with seeded data", () => {
           valueJson: { value: "At risk due to pricing dispute" },
           confidence: 0.85,
           sourceRef: "eval://gold-seed",
-          scope: { scopeType: "org", scopeId: "team-gold", projectId }
+          scope: { scopeType: "org", scopeId: tenantId, projectId }
         }
       }, claims);
 
@@ -381,8 +385,8 @@ describe("decision continuity across org team handoff", () => {
   it("org decision recorded by alice is visible to bob in the same org", async () => {
     const tenantId = `tenant-dec-${Date.now()}`;
     const projectId = `proj-dec-${Date.now()}`;
-    const aliceClaims = { sub: "alice", tenant_id: tenantId, personal_tenant_id: tenantId, roles: ["member"], scopes: ["brain.read", "brain.write"], exp: Math.floor(Date.now() / 1000) + 3600, iat: Math.floor(Date.now() / 1000), jti: "jti-d1" };
-    const bobClaims = { ...aliceClaims, sub: "bob", jti: "jti-d2" };
+    const aliceClaims = { sub: "alice", tenant_id: tenantId, personal_tenant_id: tenantId, roles: ["owner"], scopes: ["brain.read", "brain.write"], exp: Math.floor(Date.now() / 1000) + 3600, iat: Math.floor(Date.now() / 1000), jti: "jti-d1" };
+    const bobClaims = { ...aliceClaims, sub: "bob", roles: ["member"], jti: "jti-d2" };
 
     const decId = `dec-${Date.now()}`;
     // Alice records an org-level decision
@@ -401,8 +405,8 @@ describe("handoff completeness: org task visible to new team member", () => {
   it("task written by alice appears in bob's context packet after team handoff", async () => {
     const tenantId = `tenant-handoff-${Date.now()}`;
     const projectId = `proj-handoff-${Date.now()}`;
-    const aliceClaims = { sub: "alice", tenant_id: tenantId, personal_tenant_id: tenantId, roles: ["member"], scopes: ["brain.read", "brain.write"], exp: Math.floor(Date.now() / 1000) + 3600, iat: Math.floor(Date.now() / 1000), jti: "jti-h1" };
-    const bobClaims = { ...aliceClaims, sub: "bob", jti: "jti-h2" };
+    const aliceClaims = { sub: "alice", tenant_id: tenantId, personal_tenant_id: tenantId, roles: ["owner"], scopes: ["brain.read", "brain.write"], exp: Math.floor(Date.now() / 1000) + 3600, iat: Math.floor(Date.now() / 1000), jti: "jti-h1" };
+    const bobClaims = { ...aliceClaims, sub: "bob", roles: ["member"], jti: "jti-h2" };
 
     const taskId = `task-${Date.now()}`;
     // Alice creates an org-level task
@@ -422,7 +426,7 @@ describe("graph traversal: entity edge expands context beyond vector hits", () =
   it("brain.graph_search finds a fact reachable via entity edge that pure search misses", async () => {
     const tenantId = `tenant-graph1-${Date.now()}`;
     const projectId = `proj-graph1-${Date.now()}`;
-    const claims = { sub: "a1", tenant_id: tenantId, personal_tenant_id: tenantId, roles: ["member"], scopes: ["brain.read", "brain.write"], exp: Math.floor(Date.now() / 1000) + 3600, iat: Math.floor(Date.now() / 1000), jti: "jti-g1" };
+    const claims = { sub: "a1", tenant_id: tenantId, personal_tenant_id: tenantId, roles: ["owner"], scopes: ["brain.read", "brain.write"], exp: Math.floor(Date.now() / 1000) + 3600, iat: Math.floor(Date.now() / 1000), jti: "jti-g1" };
 
     // Seed a fact about Redis — unrelated wording, won't match "cache layer" semantically
     const factId = `fact-g1-${Date.now()}`;
@@ -452,7 +456,7 @@ describe("graph traversal: 2-hop path surfaces distant but connected context", (
   it("fact → entity → entity chain is followed across 2 hops", async () => {
     const tenantId = `tenant-graph2-${Date.now()}`;
     const projectId = `proj-graph2-${Date.now()}`;
-    const claims = { sub: "a1", tenant_id: tenantId, personal_tenant_id: tenantId, roles: ["member"], scopes: ["brain.read", "brain.write"], exp: Math.floor(Date.now() / 1000) + 3600, iat: Math.floor(Date.now() / 1000), jti: "jti-g2" };
+    const claims = { sub: "a1", tenant_id: tenantId, personal_tenant_id: tenantId, roles: ["owner"], scopes: ["brain.read", "brain.write"], exp: Math.floor(Date.now() / 1000) + 3600, iat: Math.floor(Date.now() / 1000), jti: "jti-g2" };
 
     // Seed: auth service → depends on → user-db entity
     const authEntityId = `ent-auth-${Date.now()}`;
@@ -482,7 +486,7 @@ describe("graph traversal: auto-extracted entities from ingest_text are findable
   it.skipIf(!process.env.OPENAI_API_KEY)("entities extracted by ingest_text appear in graph_search results", async () => {
     const tenantId = `tenant-graph3-${Date.now()}`;
     const projectId = `proj-graph3-${Date.now()}`;
-    const claims = { sub: "a1", tenant_id: tenantId, personal_tenant_id: tenantId, roles: ["member"], scopes: ["brain.read", "brain.write"], exp: Math.floor(Date.now() / 1000) + 3600, iat: Math.floor(Date.now() / 1000), jti: "jti-g3" };
+    const claims = { sub: "a1", tenant_id: tenantId, personal_tenant_id: tenantId, roles: ["owner"], scopes: ["brain.read", "brain.write"], exp: Math.floor(Date.now() / 1000) + 3600, iat: Math.floor(Date.now() / 1000), jti: "jti-g3" };
 
     // Ingest text that mentions a specific service — LLM should extract it as entity
     await dispatch({
@@ -511,7 +515,7 @@ describe("context_packet: graph enrichment adds relatedEntities", () => {
   it("packet includes relatedEntities when facts are linked to entities", async () => {
     const tenantId = `tenant-graph4-${Date.now()}`;
     const projectId = `proj-graph4-${Date.now()}`;
-    const claims = { sub: "a1", tenant_id: tenantId, personal_tenant_id: tenantId, roles: ["member"], scopes: ["brain.read", "brain.write"], exp: Math.floor(Date.now() / 1000) + 3600, iat: Math.floor(Date.now() / 1000), jti: "jti-g4" };
+    const claims = { sub: "a1", tenant_id: tenantId, personal_tenant_id: tenantId, roles: ["owner"], scopes: ["brain.read", "brain.write"], exp: Math.floor(Date.now() / 1000) + 3600, iat: Math.floor(Date.now() / 1000), jti: "jti-g4" };
 
     // Seed a fact
     const factId = `fact-g4-${Date.now()}`;

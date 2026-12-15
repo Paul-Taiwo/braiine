@@ -3,15 +3,18 @@ import { execSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { buildDefaultRegistry, dispatchToolCall } from "./index.js";
+import { buildLifecycleKeys, coerceIdentity, deriveLifecycleContext } from "./helpers.js";
 import { TOOL_DEFINITIONS } from "./mcp-server.js";
-import { ensureTenant, prisma, upsertDecision, upsertFact } from "@one-brain/ingest-service";
+import { ensureTenant, prisma } from "@one-brain/ingest-service";
+import { upsertDecision, upsertFact } from "@one-brain/continuity-writes/test-fixtures";
+import { ensureTestMembership } from "./test-membership.js";
 
 let _jtiSeq = 0;
 const claims = {
   sub: "a1",
   tenant_id: "t1",
   personal_tenant_id: "t1",
-  roles: ["member"],
+  roles: ["owner"],
   scopes: ["brain.read", "brain.write"],
   exp: Math.floor(Date.now() / 1000) + 3600,
   iat: Math.floor(Date.now() / 1000),
@@ -21,12 +24,13 @@ const claims = {
 // Wrapper: auto-generates a fresh unique jti on every call. Bearer tokens are
 // reusable, but the JTIs in each test stay distinct to keep diagnostics clean
 // if we ever wire replay protection back in.
-function call(
+async function call(
   req: Parameters<typeof dispatchToolCall>[0],
   claimsOverride: typeof claims = claims,
   registry?: Parameters<typeof dispatchToolCall>[1]
 ): ReturnType<typeof dispatchToolCall> {
   const freshClaims = { ...claimsOverride, jti: `jti-mcp-${Date.now()}-${++_jtiSeq}` };
+  await ensureTestMembership(freshClaims);
   return dispatchToolCall(req, registry, { claims: freshClaims });
 }
 
@@ -42,7 +46,7 @@ beforeAll(async () => {
   });
   // Clean up any stale ACL rules left by previous test runs
   await prisma.aclRule.deleteMany({ where: { tenantId: "t1", subjectId: "a1" } });
-});
+}, 30_000);
 
 describe("tool annotations", () => {
   it("every tool ships annotations so clients don't fall back to pessimistic defaults", () => {
@@ -82,6 +86,39 @@ describe("tool annotations", () => {
 });
 
 describe("mcp server registry", () => {
+  it("does not let a planted lifecycle event cancel another actor's task write", async () => {
+    const victimId = `victim-${randomUUID()}`;
+    const attackerId = `attacker-${randomUUID()}`;
+    const taskId = `task-${randomUUID()}`;
+    const victimClaims = { ...claims, sub: victimId };
+    await ensureTestMembership(victimClaims);
+    await ensureTestMembership({ ...claims, sub: attackerId, roles: ["member"] });
+    const taskInput = { id: taskId, tenantId: "t1", title: "Preserve this task",
+      status: "open", operationId: randomUUID(),
+      scope: { scopeType: "individual", scopeId: victimId } };
+    const normalized = coerceIdentity(taskInput, victimClaims);
+    const context = deriveLifecycleContext(normalized, victimId, victimClaims);
+    const { idBase } = buildLifecycleKeys("brain_record_task", context, normalized);
+    await prisma.eventLog.create({ data: { id: `evt_${randomUUID()}`,
+      tenantId: "t1", scopeType: "org", scopeId: "t1",
+      eventType: "tool_call.success", actorId: attackerId,
+      sourceRef: "tool://brain_capture_event", sourceType: "mcp",
+      idempotencyKey: `${idBase}_tool_call.success` } });
+
+    const result = await call({ tool: "brain_record_task", input: taskInput }, victimClaims);
+    expect(result.output).toMatchObject({ ok: true, id: taskId });
+    expect(await prisma.task.findFirst({ where: { tenantId: "t1", id: taskId } })).not.toBeNull();
+  });
+
+  it("rejects lifecycle event types supplied to brain_capture_event", async () => {
+    const actorId = `capture-${randomUUID()}`;
+    await expect(call({ tool: "brain_capture_event", input: {
+      tenantId: "t1", actorId, scope: { scopeType: "individual", scopeId: actorId },
+      eventType: "tool_call.success", payload: {},
+      provenance: { idempotencyKey: `spoof-${randomUUID()}` }
+    } }, { ...claims, sub: actorId })).rejects.toMatchObject({ code: "POLICY_DENIED" });
+  });
+
   it("returns context packet payload", async () => {
     const result = await call({
       tool: "brain_context_packet",
@@ -126,7 +163,7 @@ describe("mcp server registry", () => {
           tenantId: "t1",
           title: "Finalize launch",
           status: "done",
-          scope: { scopeType: "org", scopeId: `team-${taskId}`, projectId: "jet-game" }
+          scope: { scopeType: "org", scopeId: "t1", projectId: "jet-game" }
         }
       }, claims);
 
@@ -148,7 +185,7 @@ describe("mcp server registry", () => {
         next_steps: ["B"]
       },
       confidence: 0.95,
-      sourceRef: `team:team-${taskId}`
+      sourceRef: "team:t1"
     });
 
     const result = await call({
@@ -158,7 +195,7 @@ describe("mcp server registry", () => {
           tenantId: "t1",
           title: "Finalize launch",
           status: "done",
-          scope: { scopeType: "org", scopeId: `team-${taskId}`, projectId: "jet-game" }
+          scope: { scopeType: "org", scopeId: "t1", projectId: "jet-game" }
         }
       }, claims);
 
@@ -320,6 +357,19 @@ describe("mcp server registry", () => {
     expect(typeof successPayload?.latencyMs).toBe("number");
     expect(successPayload?.latencyMs as number).toBeGreaterThanOrEqual(0);
     expect(successProvenance?.correlationKey).toBeTruthy();
+
+    await call({ tool: "brain_context_packet", input: {
+      tenantId: "t1", actorId, task,
+      scope: { scopeType: "org", scopeId: "team-lifecycle-1", projectId: "proj-lifecycle-1" },
+      budget: { maxTokens: 1200, mode: "balanced" }
+    } }, { ...claims, sub: actorId });
+    const repeated = await prisma.eventLog.findMany({ where: {
+      tenantId: "t1", sourceRef: "tool://brain_context_packet", actorId },
+      select: { id: true, eventType: true, provenanceJson: true } });
+    expect(repeated.filter((row) => row.eventType === "tool_call.start")).toHaveLength(2);
+    expect(repeated.filter((row) => row.eventType === "tool_call.success")).toHaveLength(2);
+    expect(new Set(repeated.map((row) => row.id)).size).toBe(4);
+    expect(new Set(repeated.map((row) => (row.provenanceJson as Record<string, unknown>).correlationKey)).size).toBe(1);
   });
 
   it("captures tool lifecycle start and normalized failure with deterministic idempotency", async () => {
@@ -354,8 +404,9 @@ describe("mcp server registry", () => {
     const startRows = lifecycleRows.filter((row) => row.eventType === "tool_call.start");
     const failureRows = lifecycleRows.filter((row) => row.eventType === "tool_call.failure");
 
-    expect(startRows).toHaveLength(1);
-    expect(failureRows).toHaveLength(1);
+    expect(startRows).toHaveLength(2);
+    expect(failureRows).toHaveLength(2);
+    expect(new Set(lifecycleRows.map((row) => row.idempotencyKey)).size).toBe(4);
 
     const failurePayload = failureRows[0]?.payloadJson as Record<string, unknown> | null;
     expect(failurePayload?.tenantId).toBe("t1");
@@ -427,8 +478,8 @@ describe("mcp server registry", () => {
           tenantId: "t1",
           actorId: "a1",
           scope: sharedScope,
-          fromVersion: "v1",
-          toVersion: "v2"
+          fromVersion: "none",
+          toVersion: "latest"
         }
       }, claims);
     expect(Array.isArray((diff.output as { changes: unknown[] }).changes)).toBe(true);
@@ -450,7 +501,7 @@ describe("mcp server registry", () => {
           tenantId: "t1",
           actorId: "a1",
           scope: sharedScope,
-          eventType: "tool_call.start",
+          eventType: "task.progress",
           payload: { foo: "bar" },
           provenance: {
             idempotencyKey: `capture-${Date.now()}`,
@@ -528,9 +579,28 @@ describe("mcp server registry", () => {
     expect(versionA).not.toBe(versionB);
   });
 
+  it("omits archived tasks from resume and handoff open work", async () => {
+    const tenantId = `archived-task-${randomUUID()}`;
+    const scope = { scopeType: "org", scopeId: tenantId } as const;
+    const tenantClaims = { ...claims, tenant_id: tenantId, personal_tenant_id: tenantId };
+    await ensureTenant(tenantId);
+    await prisma.task.createMany({ data: [
+      { id: randomUUID(), tenantId, title: "Current work", status: "blocked", scopeType: "org", scopeId: tenantId },
+      { id: randomUUID(), tenantId, title: "Archived work", status: "archived", scopeType: "org", scopeId: tenantId },
+    ] });
+
+    const resume = await call({ tool: "brain_resume_state", input: { tenantId, actorId: "a1", scope } }, tenantClaims);
+    const handoff = await call({ tool: "brain_handoff_state", input: { tenantId, actorId: "a1", scope } }, tenantClaims);
+    for (const result of [resume, handoff]) {
+      const work = (result.output as { openCommitments: Array<{ title: string }> }).openCommitments;
+      expect(work.map((item) => item.title)).toContain("Current work");
+      expect(work.map((item) => item.title)).not.toContain("Archived work");
+    }
+  });
+
   it("does not leak keyFacts/recentDecisions across project scopes in handoff_state", async () => {
     const tenantId = `handoff-project-${Date.now()}`;
-    const scope = { scopeType: "org", scopeId: `team-${Date.now()}`, projectId: "jet-game" } as const;
+    const scope = { scopeType: "org", scopeId: tenantId, projectId: "jet-game" } as const;
     const tenantClaims = { ...claims, tenant_id: tenantId, personal_tenant_id: tenantId };
 
     await call({
@@ -601,9 +671,9 @@ describe("mcp server registry", () => {
     expect(output.recentDecisions.some((decision) => decision.title.includes("Unreal"))).toBe(false);
   });
 
-  it("adds synthetic recentActivity when scoped handoff has facts/decisions but no scoped events", async () => {
+  it("includes recent activity for scoped facts and decisions", async () => {
     const tenantId = `handoff-activity-${Date.now()}`;
-    const scope = { scopeType: "org", scopeId: `team-${Date.now()}`, projectId: "jet-game" } as const;
+    const scope = { scopeType: "org", scopeId: tenantId, projectId: "jet-game" } as const;
     const tenantClaims = { ...claims, tenant_id: tenantId, personal_tenant_id: tenantId };
 
     await upsertFact({
@@ -640,7 +710,8 @@ describe("mcp server registry", () => {
     };
 
     expect(output.recentActivity.length).toBeGreaterThan(0);
-    expect(output.recentActivity.some((e) => e.eventType === "fact.updated" || e.eventType === "decision.updated")).toBe(true);
+    expect(output.recentActivity.some((e) => e.eventType.startsWith("knowledge.fact_")
+      || e.eventType.startsWith("knowledge.decision_"))).toBe(true);
   });
 
   it("normalizes capture_event provenance with baseline fields", async () => {

@@ -1,4 +1,9 @@
+import { commitExtractedClaims, continuityNow, prepareExtractedClaims,
+  type ExtractedClaimInput } from "@one-brain/continuity-writes";
 import { createHash, randomUUID } from "node:crypto";
+import { upsertFactForPrincipal, writeDecisionForPrincipal, writeTaskForPrincipal } from "@one-brain/continuity-writes";
+import { dismissPossibleDuplicate } from "@one-brain/continuity-writes";
+import { z } from "zod";
 import {
   FactWriteSchema,
   DecisionWriteSchema,
@@ -10,41 +15,62 @@ import {
   type Claims
 } from "@one-brain/contracts";
 import {
-  appendEventLink,
   appendEventLog,
   enqueueConsolidation,
   extractFromText,
   prisma,
   toJson,
-  upsertDecision,
-  upsertFact,
-  upsertTask
+  type ExtractedItemSets
 } from "@one-brain/ingest-service";
-import type { ToolRegistry } from "./types.js";
+import { McpToolError, type ToolRegistry } from "./types.js";
 import { coerceScope } from "./helpers.js";
 import { buildGraphHandlers } from "./handlers-graph.js";
 import { enforceWritePermission } from "./policy.js";
 import { handleSetupCapture } from "./setup-capture/index.js";
 
-export function buildWriteHandlers(claims: Claims): Partial<ToolRegistry> {
+export function buildWriteHandlers(
+  claims: Claims,
+  options: { extract?: (content: string, format: "markdown" | "plaintext" | "transcript") => Promise<ExtractedItemSets> } = {}
+): Partial<ToolRegistry> {
   return {
+    "brain_dismiss_possible_duplicate": async (input) => {
+      const safeInput = z.object({ tenantId: z.string().min(1), pairId: z.string().min(1),
+        operationId: z.string().min(1) }).parse(input);
+      const result = await dismissPossibleDuplicate({ tenantId: safeInput.tenantId,
+        pairId: safeInput.pairId, operationKey: safeInput.operationId,
+        principal: claims.client_id ? { kind: "agent", userId: claims.sub, agentId: claims.client_id }
+          : { kind: "user", userId: claims.sub } });
+      return { ok: true, ...result };
+    },
     "brain_upsert_fact": async (input) => {
       const safeInput = FactWriteSchema.parse(coerceScope(input, claims.sub));
       enforceWritePermission(safeInput.tenantId, claims, safeInput.scope);
-      await upsertFact({ ...safeInput, storedBy: safeInput.storedBy ?? claims.sub, agentId: claims.client_id ?? undefined });
-      return { ok: true, id: safeInput.id };
+      const result = await upsertFactForPrincipal(
+        { ...safeInput, storedBy: claims.sub, agentId: claims.client_id ?? undefined,
+          scope: safeInput.scope! },
+        claims.client_id ? { kind: "agent", userId: claims.sub, agentId: claims.client_id }
+          : { kind: "user", userId: claims.sub }
+      );
+      return { ok: true, ...result };
     },
     "brain_record_decision": async (input) => {
       const safeInput = DecisionWriteSchema.parse(coerceScope(input, claims.sub));
       enforceWritePermission(safeInput.tenantId, claims, safeInput.scope);
-      await upsertDecision({ ...safeInput, storedBy: safeInput.storedBy ?? claims.sub });
-      return { ok: true, id: safeInput.id };
+      const result = await writeDecisionForPrincipal({ ...safeInput, storedBy: claims.sub,
+        scope: safeInput.scope! }, claims.client_id
+          ? { kind: "agent", userId: claims.sub, agentId: claims.client_id }
+          : { kind: "user", userId: claims.sub });
+      return { ok: true, ...result };
     },
     "brain_record_task": async (input) => {
       const safeInput = TaskWriteSchema.parse(coerceScope(input, claims.sub));
       enforceWritePermission(safeInput.tenantId, claims, safeInput.scope);
-      await upsertTask({ ...safeInput, storedBy: safeInput.storedBy ?? claims.sub });
-      const response: Record<string, unknown> = { ok: true, id: safeInput.id };
+      const ownedTask = { ...safeInput, storedBy: claims.sub };
+      const write = await writeTaskForPrincipal({ ...ownedTask, scope: safeInput.scope! },
+        claims.client_id ? { kind: "agent", userId: claims.sub, agentId: claims.client_id }
+          : { kind: "user", userId: claims.sub });
+      if (write.alreadyApplied) return { ok: true, id: safeInput.id, alreadyApplied: true };
+      const response: Record<string, unknown> = { ok: true, id: safeInput.id, revision: write.revision };
 
       if (safeInput.status === "done") {
         try {
@@ -96,8 +122,8 @@ export function buildWriteHandlers(claims: Claims): Partial<ToolRegistry> {
               ]
             }];
           }
-        } catch {
-          // best-effort — never block the response
+        } catch (error) {
+          console.error("[mcp] task handoff check failed", error);
         }
       }
 
@@ -105,13 +131,16 @@ export function buildWriteHandlers(claims: Claims): Partial<ToolRegistry> {
     },
     "brain_capture_event": async (input) => {
       const safeInput = CaptureEventInputSchema.parse(coerceScope(input, claims.sub));
+      if (safeInput.eventType.startsWith("tool_call.")) {
+        throw new McpToolError("POLICY_DENIED", "This event type is reserved for server telemetry");
+      }
       enforceWritePermission(safeInput.tenantId, claims, safeInput.scope);
       const provenance = safeInput.provenance ?? {};
       const normalizedProvenance: Record<string, unknown> = {
+        ...(provenance as Record<string, unknown>),
         source: "tool://brain_capture_event",
-        storedBy: safeInput.actorId,
-        capturedAt: new Date().toISOString(),
-        ...(provenance as Record<string, unknown>)
+        storedBy: claims.sub,
+        capturedAt: continuityNow().toISOString()
       };
       const provenanceIdempotencyKey = normalizedProvenance.idempotencyKey;
       const idempotencyFromProvenance =
@@ -119,10 +148,22 @@ export function buildWriteHandlers(claims: Claims): Partial<ToolRegistry> {
           ? provenanceIdempotencyKey
           : null;
 
+      const evidenceLinks = Array.isArray((provenance as Record<string, unknown>).evidenceLinks)
+        ? ((provenance as Record<string, unknown>).evidenceLinks as Array<Record<string, unknown>>)
+          .filter((link) => typeof link.targetRef === "string" && typeof link.linkType === "string")
+          .map((link) => ({
+            linkType: link.linkType as string,
+            targetRef: link.targetRef as string,
+            linkedEventId: typeof link.linkedEventId === "string" ? link.linkedEventId : undefined,
+            metadataJson: typeof link.metadata === "object" && link.metadata !== null
+              ? link.metadata as Record<string, unknown> : {}
+          }))
+        : [];
+
       const persisted = await appendEventLog({
         id: `evt_${randomUUID()}`,
         tenantId: safeInput.tenantId,
-        actorId: safeInput.actorId,
+        actorId: claims.sub,
         agentId: claims.client_id ?? null,
         eventType: safeInput.eventType,
         sourceType: "mcp",
@@ -130,29 +171,11 @@ export function buildWriteHandlers(claims: Claims): Partial<ToolRegistry> {
         scope: safeInput.scope,
         payloadJson: safeInput.payload,
         provenanceJson: normalizedProvenance,
+        evidenceLinks,
         idempotencyKey:
           idempotencyFromProvenance ??
-          `capture_${safeInput.actorId}_${safeInput.scope.scopeType}_${safeInput.scope.scopeId}_${safeInput.eventType}_${Date.now()}`
+          `capture_${claims.sub}_${safeInput.scope.scopeType}_${safeInput.scope.scopeId}_${safeInput.eventType}_${continuityNow().getTime()}`
       });
-
-      const evidenceLinks = Array.isArray((provenance as Record<string, unknown>).evidenceLinks)
-        ? ((provenance as Record<string, unknown>).evidenceLinks as Array<Record<string, unknown>>)
-        : [];
-
-      for (const link of evidenceLinks) {
-        if (typeof link.targetRef !== "string" || typeof link.linkType !== "string") {
-          continue;
-        }
-
-        await appendEventLink({
-          tenantId: safeInput.tenantId,
-          eventId: persisted.id,
-          linkType: link.linkType,
-          targetRef: link.targetRef,
-          linkedEventId: typeof link.linkedEventId === "string" ? link.linkedEventId : undefined,
-          metadataJson: typeof link.metadata === "object" && link.metadata !== null ? (link.metadata as Record<string, unknown>) : {}
-        });
-      }
 
       if (persisted.inserted) {
         await enqueueConsolidation({ tenantId: safeInput.tenantId, eventId: persisted.id });
@@ -160,7 +183,7 @@ export function buildWriteHandlers(claims: Claims): Partial<ToolRegistry> {
 
       return CaptureEventOutputSchema.parse({
         tenantId: safeInput.tenantId,
-        actorId: safeInput.actorId,
+        actorId: claims.sub,
         scope: safeInput.scope,
         eventId: persisted.id,
         accepted: true
@@ -169,11 +192,18 @@ export function buildWriteHandlers(claims: Claims): Partial<ToolRegistry> {
     "brain_ingest_text": async (input) => {
       const safeInput = IngestTextInputSchema.parse(coerceScope(input, claims.sub));
       enforceWritePermission(safeInput.tenantId, claims, safeInput.scope);
-      const extracted = await extractFromText(safeInput.content, safeInput.format);
+      if (safeInput.actorId !== claims.sub) {
+        throw new McpToolError("UNAUTHORIZED_SCOPE", "Ingest actor must match the authenticated principal");
+      }
+      const extracted = await (options.extract ?? extractFromText)(safeInput.content, safeInput.format);
 
       const factIds: string[] = [];
       const decisionIds: string[] = [];
       const taskIds: string[] = [];
+      const extractedClaims: ExtractedClaimInput[] = [];
+      const sourceRef = safeInput.sourceRef ?? "ingest://text";
+      const principal = claims.client_id ? { kind: "agent" as const, userId: claims.sub, agentId: claims.client_id }
+        : { kind: "user" as const, userId: claims.sub };
 
       for (const item of extracted.facts) {
         const id = `ing_fact_${createHash("sha256")
@@ -181,7 +211,7 @@ export function buildWriteHandlers(claims: Claims): Partial<ToolRegistry> {
           .digest("hex")
           .slice(0, 16)}`;
         factIds.push(id);
-        await upsertFact({
+        extractedClaims.push({ kind: "fact", value: {
           id,
           tenantId: safeInput.tenantId,
           key: item.key,
@@ -192,11 +222,11 @@ export function buildWriteHandlers(claims: Claims): Partial<ToolRegistry> {
           validFrom: item.validFrom,
           validUntil: item.validUntil,
           ...(item.supersedes ? { linkKind: "supersedes" as const } : {}),
-          sourceRef: safeInput.sourceRef ?? "ingest://text",
+          sourceRef,
           storedBy: safeInput.actorId,
           agentId: claims.client_id ?? undefined,
           scope: safeInput.scope
-        });
+        } });
       }
 
       for (const item of extracted.decisions) {
@@ -205,16 +235,16 @@ export function buildWriteHandlers(claims: Claims): Partial<ToolRegistry> {
           .digest("hex")
           .slice(0, 16)}`;
         decisionIds.push(id);
-        await upsertDecision({
+        extractedClaims.push({ kind: "decision", value: {
           id,
           tenantId: safeInput.tenantId,
           title: item.title,
           rationale: item.rationale,
           status: "open",
-          sourceRef: safeInput.sourceRef ?? "ingest://text",
+          sourceRef,
           storedBy: safeInput.actorId,
           scope: safeInput.scope
-        });
+        } });
       }
 
       for (const item of extracted.tasks) {
@@ -223,56 +253,44 @@ export function buildWriteHandlers(claims: Claims): Partial<ToolRegistry> {
           .digest("hex")
           .slice(0, 16)}`;
         taskIds.push(id);
-        await upsertTask({
+        extractedClaims.push({ kind: "task", value: {
           id,
           tenantId: safeInput.tenantId,
           title: item.title,
           status: item.status,
-          sourceRef: safeInput.sourceRef ?? "ingest://text",
+          sourceRef,
           storedBy: safeInput.actorId,
           scope: safeInput.scope
-        });
+        } });
       }
 
       for (const item of extracted.conventions) {
-        await prisma.convention.upsert({
-          where: {
-            tenantId_scopeType_scopeId_key: {
-              tenantId: safeInput.tenantId,
-              scopeType: safeInput.scope.scopeType,
-              scopeId: safeInput.scope.scopeId,
-              key: item.key
-            }
-          },
-          create: {
-            id: `conv_${createHash("sha256")
-              .update(`${safeInput.tenantId}:${safeInput.scope.scopeType}:${safeInput.scope.scopeId}:${item.key}`)
-              .digest("hex")
-              .slice(0, 16)}`,
-            tenantId: safeInput.tenantId,
-            scopeType: safeInput.scope.scopeType,
-            scopeId: safeInput.scope.scopeId,
-            category: "ingested",
-            key: item.key,
-            value: item.value,
-            source: safeInput.sourceRef ?? "ingest://text"
-          },
-          update: {
-            value: item.value,
-            source: safeInput.sourceRef ?? "ingest://text"
-          }
-        });
+        extractedClaims.push({ kind: "convention", value: {
+          id: `conv_${createHash("sha256")
+            .update(`${safeInput.tenantId}:${safeInput.scope.scopeType}:${safeInput.scope.scopeId}:${item.key}`)
+            .digest("hex")
+            .slice(0, 16)}`,
+          tenantId: safeInput.tenantId,
+          scope: safeInput.scope,
+          key: item.key,
+          value: item.value,
+          source: sourceRef,
+          category: "ingested"
+        } });
       }
 
-      // Auto-create entities extracted from text
+      const preparedClaims = await prepareExtractedClaims(extractedClaims, principal,
+        { tenantId: safeInput.tenantId, scope: safeInput.scope }, randomUUID());
       const entityNameToId = new Map<string, string>();
-      for (const item of (extracted.entities ?? [])) {
+      const committedClaims = await prisma.$transaction(async (tx) => {
+        const results = await commitExtractedClaims(preparedClaims, tx);
+        for (const item of (extracted.entities ?? [])) {
         const entityId = `ent_${createHash("sha256")
           .update(`${safeInput.tenantId}:${item.type}:${item.name}`)
           .digest("hex")
           .slice(0, 16)}`;
         entityNameToId.set(item.name, entityId);
-        await prisma.entity.upsert({
+        await tx.entity.upsert({
           where: { tenantId_id: { tenantId: safeInput.tenantId, id: entityId } },
           create: {
             id: entityId,
@@ -283,10 +301,8 @@ export function buildWriteHandlers(claims: Claims): Partial<ToolRegistry> {
           },
           update: { attrsJson: toJson(item.attrs) }
         });
-      }
-
-      // Auto-create edges between extracted entities
-      for (const edge of (extracted.edges ?? [])) {
+        }
+        for (const edge of (extracted.edges ?? [])) {
         const fromId = entityNameToId.get(edge.from);
         const toId = entityNameToId.get(edge.to);
         if (!fromId || !toId) continue;
@@ -294,7 +310,7 @@ export function buildWriteHandlers(claims: Claims): Partial<ToolRegistry> {
           .update(`${safeInput.tenantId}:${fromId}:${toId}:${edge.kind}`)
           .digest("hex")
           .slice(0, 16)}`;
-        await prisma.entityEdge.upsert({
+        await tx.entityEdge.upsert({
           where: { id: edgeId },
           create: {
             id: edgeId,
@@ -309,7 +325,11 @@ export function buildWriteHandlers(claims: Claims): Partial<ToolRegistry> {
           },
           update: { weight: 1.0 }
         });
-      }
+        }
+        return results;
+      }, { timeout: 60_000 });
+      decisionIds.splice(0, decisionIds.length,
+        ...committedClaims.filter((claim) => claim.kind === "decision").map((claim) => claim.id));
 
       return IngestTextOutputSchema.parse({
         tenantId: safeInput.tenantId,

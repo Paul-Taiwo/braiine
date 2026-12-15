@@ -1,3 +1,4 @@
+import { continuityNow } from "@one-brain/continuity-writes";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { SharedScopeSchema, type Claims } from "@one-brain/contracts";
@@ -119,7 +120,8 @@ export function buildGraphHandlers(claims: Claims): Partial<ToolRegistry> {
           ts_rank(search_tsv, plainto_tsquery('english', ${safe.query})) AS rank
         FROM facts
         WHERE tenant_id = ${safe.tenantId}
-          AND (valid_until IS NULL OR valid_until > now())
+          AND (valid_from IS NULL OR valid_from <= ${continuityNow()})
+          AND (valid_until IS NULL OR valid_until > ${continuityNow()})
           AND search_tsv @@ plainto_tsquery('english', ${safe.query})
           AND (${safe.scope.projectId ?? null}::text IS NULL OR project_id = ${safe.scope.projectId ?? null})
           AND (scope_type != 'individual' OR scope_id = ${safe.actorId})
@@ -187,7 +189,8 @@ export function buildGraphHandlers(claims: Claims): Partial<ToolRegistry> {
           id: { in: allIds },
           tenantId: safe.tenantId,
           AND: [
-            { OR: [{ validUntil: null }, { validUntil: { gt: new Date() } }] },
+            { OR: [{ validFrom: null }, { validFrom: { lte: continuityNow() } }] },
+            { OR: [{ validUntil: null }, { validUntil: { gt: continuityNow() } }] },
             { OR: [{ scopeType: { not: "individual" } }, { scopeId: safe.actorId }] }
           ]
         },

@@ -1,6 +1,9 @@
 import { createServer } from "node:http";
 import { ZodError } from "zod";
 import { AuthError, authenticate, enforceTenantBinding, requireScope } from "@one-brain/auth-middleware";
+import type { Claims } from "@one-brain/contracts";
+import { isAccessSessionActive } from "@one-brain/db";
+import { upsertFactForPrincipal, writeDecisionForPrincipal, writeTaskForPrincipal } from "@one-brain/continuity-writes";
 import {
   DecisionWriteSchema,
   FactWriteSchema,
@@ -9,7 +12,7 @@ import {
   MemoryEventWriteSchema,
   TaskWriteSchema
 } from "@one-brain/contracts";
-import { insertMemoryEvent, queryMemoryEvents, upsertDecision, upsertFact, upsertTask } from "./db.js";
+import { insertMemoryEvent, prisma, queryMemoryEvents } from "./db.js";
 
 if (!process.env.JWT_SECRET) throw new Error("JWT_SECRET env var is required");
 const secret: string = process.env.JWT_SECRET;
@@ -37,25 +40,40 @@ async function readJson(req: import("node:http").IncomingMessage): Promise<JsonM
   }
 }
 
-function authenticateRequest(req: import("node:http").IncomingMessage, scope: string): string {
+async function authorizeIngestRequest(
+  req: import("node:http").IncomingMessage,
+  permission: "brain.read" | "brain.write",
+  tenantId: string
+): Promise<{ claims: Claims; role: string }> {
   const authed = authenticate({ headers: { authorization: req.headers.authorization } }, secret);
-  requireScope(authed, scope);
-  return authed.auth!.tenant_id;
+  requireScope(authed, permission);
+  enforceTenantBinding(authed, tenantId);
+  const claims = authed.auth!;
+  if (claims.session_id) {
+    if (!(await isAccessSessionActive(prisma, claims.sub, claims.session_id))) {
+      throw new AuthError("Login session was revoked", "UNAUTHORIZED_SCOPE", 401);
+    }
+  }
+  const user = await prisma.user.findUnique({ where: { id: claims.sub }, select: { id: true } });
+  if (!user) throw new AuthError("Workspace access was revoked", "UNAUTHORIZED_SCOPE", 401);
+  const membership = await prisma.userTenantMembership.findUnique({
+    where: { userId_tenantId: { userId: claims.sub, tenantId } },
+    select: { role: true }
+  });
+  if (!membership) throw new AuthError("Workspace access was revoked", "UNAUTHORIZED_SCOPE", 401);
+  return { claims, role: membership.role };
 }
 
-function makeAuthForBinding(tenantId: string): import("@one-brain/auth-middleware").RequestLike {
-  return {
-    headers: {},
-    auth: {
-      tenant_id: tenantId,
-      sub: "",
-      roles: [],
-      scopes: [],
-      exp: 0,
-      iat: 0,
-      jti: ""
+function authorizeIngestWriteScope(claims: Claims, role: string, scope: { scopeType: string; scopeId: string }): void {
+  if (scope.scopeType === "individual") {
+    if (scope.scopeId !== claims.sub) {
+      throw new AuthError("Cannot write another actor's private scope", "UNAUTHORIZED_SCOPE", 403);
     }
-  };
+    return;
+  }
+  if (role !== "owner" && role !== "admin") {
+    throw new AuthError("Org writes require owner or admin", "INSUFFICIENT_PERMISSIONS", 403);
+  }
 }
 
 const server = createServer(async (req, res) => {
@@ -68,57 +86,63 @@ const server = createServer(async (req, res) => {
 
   try {
     if (req.method === "POST" && url.pathname === "/ingest/memory-events") {
-      const tenantId = authenticateRequest(req, "brain.write");
       const body = MemoryEventWriteSchema.parse(await readJson(req));
-      enforceTenantBinding(makeAuthForBinding(tenantId), body.tenantId);
-      const result = await insertMemoryEvent(body);
+      const { claims, role } = await authorizeIngestRequest(req, "brain.write", body.tenantId);
+      const scope = body.scope ?? { scopeType: "individual" as const, scopeId: claims.sub };
+      authorizeIngestWriteScope(claims, role, scope);
+      const result = await insertMemoryEvent({ ...body, actorId: claims.sub, scope });
       res.writeHead(result.inserted ? 201 : 200, { "content-type": "application/json" });
       res.end(JSON.stringify({ ok: true, ...result }));
       return;
     }
 
     if (req.method === "GET" && url.pathname === "/ingest/memory-events") {
-      const tenantId = authenticateRequest(req, "brain.read");
       const query = MemoryEventQuerySchema.parse({
         tenantId: url.searchParams.get("tenantId"),
         eventType: url.searchParams.get("eventType") ?? undefined,
         limit: url.searchParams.get("limit") ?? undefined,
         before: url.searchParams.get("before") ?? undefined
       });
-      enforceTenantBinding(makeAuthForBinding(tenantId), query.tenantId);
-      const events = (await queryMemoryEvents(query)).map((event) => MemoryEventReadSchema.parse(event));
+      const { claims } = await authorizeIngestRequest(req, "brain.read", query.tenantId);
+      const events = (await queryMemoryEvents(query, claims.sub)).map((event) => MemoryEventReadSchema.parse(event));
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ ok: true, events }));
       return;
     }
 
     if (req.method === "POST" && url.pathname === "/ingest/facts") {
-      const tenantId = authenticateRequest(req, "brain.write");
       const body = FactWriteSchema.parse(await readJson(req));
-      enforceTenantBinding(makeAuthForBinding(tenantId), body.tenantId);
-      await upsertFact(body);
+      const { claims, role } = await authorizeIngestRequest(req, "brain.write", body.tenantId);
+      const scope = body.scope ?? { scopeType: "individual" as const, scopeId: claims.sub };
+      authorizeIngestWriteScope(claims, role, scope);
+      const result = await upsertFactForPrincipal({ ...body, storedBy: claims.sub, scope },
+        { kind: "user", userId: claims.sub });
       res.writeHead(201, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok: true, id: body.id }));
+      res.end(JSON.stringify({ ok: true, ...result }));
       return;
     }
 
     if (req.method === "POST" && url.pathname === "/ingest/decisions") {
-      const tenantId = authenticateRequest(req, "brain.write");
       const body = DecisionWriteSchema.parse(await readJson(req));
-      enforceTenantBinding(makeAuthForBinding(tenantId), body.tenantId);
-      await upsertDecision(body);
+      const { claims, role } = await authorizeIngestRequest(req, "brain.write", body.tenantId);
+      const scope = body.scope ?? { scopeType: "individual" as const, scopeId: claims.sub };
+      authorizeIngestWriteScope(claims, role, scope);
+      const result = await writeDecisionForPrincipal({ ...body, storedBy: claims.sub, scope },
+        { kind: "user", userId: claims.sub });
       res.writeHead(201, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok: true, id: body.id }));
+      res.end(JSON.stringify({ ok: true, ...result }));
       return;
     }
 
     if (req.method === "POST" && url.pathname === "/ingest/tasks") {
-      const tenantId = authenticateRequest(req, "brain.write");
       const body = TaskWriteSchema.parse(await readJson(req));
-      enforceTenantBinding(makeAuthForBinding(tenantId), body.tenantId);
-      await upsertTask(body);
+      const { claims, role } = await authorizeIngestRequest(req, "brain.write", body.tenantId);
+      const scope = body.scope ?? { scopeType: "individual" as const, scopeId: claims.sub };
+      authorizeIngestWriteScope(claims, role, scope);
+      const result = await writeTaskForPrincipal({ ...body, storedBy: claims.sub, scope },
+        { kind: "user", userId: claims.sub });
       res.writeHead(201, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok: true, id: body.id }));
+      res.end(JSON.stringify({ ok: true, ...result }));
       return;
     }
 
@@ -143,6 +167,16 @@ const server = createServer(async (req, res) => {
     if (error instanceof ZodError) {
       res.writeHead(400, { "content-type": "application/json" });
       res.end(JSON.stringify({ error: "VALIDATION_ERROR", message: err.message }));
+      return;
+    }
+    if (err.code === "UNAUTHORIZED_SCOPE") {
+      res.writeHead(403, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: err.code, message: err.message }));
+      return;
+    }
+    if (err.code === "VERSION_CONFLICT" || err.code === "IDEMPOTENCY_CONFLICT" || err.code === "PROJECTION_UNCERTAIN" || err.code === "FACT_LINK_SCOPE_CONFLICT" || err.code === "STALE_FACT_WRITE" || err.code === "STALE_PREPARE") {
+      res.writeHead(409, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: err.code, message: err.message }));
       return;
     }
     console.error("[ingest] internal error", err);

@@ -10,7 +10,7 @@ generator client {
 datasource db {
   provider   = "postgresql"
   url        = env("DATABASE_URL")
-  extensions = [vector]
+  extensions = [vector, pg_trgm]
 }
 
 model Tenant {
@@ -20,15 +20,26 @@ model Tenant {
   isPersonal  Boolean   @default(false) @map("is_personal")
   trialEndsAt DateTime? @map("trial_ends_at")
   createdAt   DateTime  @default(now()) @map("created_at")
+  conventionWriteOrder BigInt @default(0) @map("convention_write_order")
 
   facts            Fact[]
+  factPossibleDuplicates FactPossibleDuplicate[]
+  factRevisions    FactRevision[]
+  factWriteLocks   FactWriteLock[]
   decisions        Decision[]
+  decisionRevisions DecisionRevision[]
   tasks            Task[]
+  taskRevisions    TaskRevision[]
+  taskOperations   TaskOperation[]
+  continuityOperations ContinuityOperation[]
+  continuityOutbox ContinuityOutbox[]
   memoryEvents     MemoryEvent[]
   eventLog         EventLog[]
   eventLinks       EventLink[]
   workingState     WorkingState[]
+  workingStateRevisions WorkingStateRevision[]
   conventions      Convention[]
+  conventionRevisions ConventionRevision[]
   commitments      Commitment[]
   packetTraces     PacketTrace[]
   vectorRecords    VectorRecord[]
@@ -74,9 +85,15 @@ model MemoryEvent {
   actorId        String?  @map("actor_id")
   sourceType     String?  @map("source_type")
   sourceRef      String?  @map("source_ref")
+  scopeType      String?  @map("scope_type")
+  scopeId        String?  @map("scope_id")
+  projectId      String?  @map("project_id")
+  workflowId     String?  @map("workflow_id")
+  entityId       String?  @map("entity_id")
   payloadJson    Json     @map("payload_json")
   idempotencyKey String   @map("idempotency_key")
   createdAt      DateTime @default(now()) @map("created_at")
+  projectedAt    DateTime? @map("projected_at")
 
   tenant Tenant @relation(fields: [tenantId], references: [id])
 
@@ -87,6 +104,7 @@ model MemoryEvent {
 model Fact {
   id               String
   tenantId         String    @map("tenant_id")
+  revision         Int       @default(1)
   key              String
   valueJson        Json      @map("value_json")
   confidence       Decimal?
@@ -97,6 +115,7 @@ model Fact {
   validFrom        DateTime? @map("valid_from")
   validUntil       DateTime? @map("valid_until")
   staleAt          DateTime? @map("stale_at")
+  archivedAt       DateTime? @map("archived_at")
   supersedesFactId String?   @map("supersedes_fact_id")
   linkedFactId     String?   @map("linked_fact_id")
   linkKind         String?   @map("link_kind")
@@ -106,6 +125,7 @@ model Fact {
   scopeId          String    @default("system") @map("scope_id")
   agentId          String?   @map("agent_id")
   createdAt        DateTime  @default(now()) @map("created_at")
+  createdOrder     BigInt    @default(autoincrement()) @map("created_order")
   updatedAt        DateTime  @default(now()) @updatedAt @map("updated_at")
 
   /// Generated tsvector column for BM25 / full-text search via brain_graph_search.
@@ -120,6 +140,78 @@ model Fact {
   @@index([tenantId], map: "idx_facts_tenant")
   @@index([searchTsv], type: Gin, map: "idx_facts_tsv")
   @@map("facts")
+}
+
+model FactPossibleDuplicate {
+  id                String    @id
+  tenantId          String    @map("tenant_id")
+  factId            String    @map("fact_id")
+  candidateFactId   String    @map("candidate_fact_id")
+  factRevision      Int       @map("fact_revision")
+  candidateRevision Int       @map("candidate_revision")
+  similarity        Float
+  scopeType         String    @map("scope_type")
+  scopeId           String    @map("scope_id")
+  projectId         String?   @map("project_id")
+  status            String    @default("open")
+  detectedAt        DateTime  @map("detected_at")
+  resolvedAt        DateTime? @map("resolved_at")
+  resolvedBy        String?   @map("resolved_by")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, factId, candidateFactId])
+  @@index([tenantId, status, scopeType, scopeId])
+  @@index([tenantId, candidateFactId, status])
+  @@map("fact_possible_duplicates")
+}
+
+/// Immutable fact snapshots captured in the same transaction as each source
+/// mutation. A baseline says only what was known when this ledger was added.
+model FactRevision {
+  tenantId         String   @map("tenant_id")
+  factId           String   @map("fact_id")
+  captureSeq       Int      @map("capture_seq")
+  factRevision     Int?     @map("fact_revision")
+  key              String
+  valueJson        Json     @map("value_json")
+  confidence       Decimal?
+  sourceRef        String?  @map("source_ref")
+  category         String?
+  memoryTier       String?  @map("memory_tier")
+  projectId        String?  @map("project_id")
+  validFrom        DateTime? @map("valid_from")
+  validUntil       DateTime? @map("valid_until")
+  staleAt          DateTime? @map("stale_at")
+  supersedesFactId String?  @map("supersedes_fact_id")
+  linkedFactId     String?  @map("linked_fact_id")
+  linkKind         String?  @map("link_kind")
+  storedBy         String?  @map("stored_by")
+  sessionRef       String?  @map("session_ref")
+  scopeType        String   @map("scope_type")
+  scopeId          String   @map("scope_id")
+  agentId          String?  @map("agent_id")
+  capturedAt       DateTime @default(now()) @map("captured_at")
+  captureKind      String   @default("write") @map("capture_kind")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@id([tenantId, factId, captureSeq])
+  @@index([tenantId, capturedAt(sort: Desc)], map: "idx_fact_revisions_tenant_captured")
+  @@map("fact_revisions")
+}
+
+/// Serializes fact writes for one tenant/scope/project/key so concurrent
+/// equal-confidence updates cannot both become current.
+model FactWriteLock {
+  id        String   @id
+  tenantId  String   @map("tenant_id")
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId], map: "idx_fact_write_locks_tenant")
+  @@map("fact_write_locks")
 }
 
 model Artifact {
@@ -152,6 +244,7 @@ model Artifact {
   @@id([tenantId, id])
   @@index([folderId, path], map: "idx_artifacts_folder_path")
   @@index([folderId], map: "idx_artifacts_folder")
+  @@index([name(ops: raw("gin_trgm_ops"))], type: Gin, map: "idx_artifacts_name_trgm")
   @@map("artifacts")
 }
 
@@ -162,6 +255,7 @@ model Decision {
   rationale  String?
   ownerId    String?  @map("owner_id")
   status     String   @default("open")
+  revision   Int      @default(1)
   archivedFromStatus String? @map("archived_from_status")
   sourceRef  String?  @map("source_ref")
   projectId  String?  @map("project_id")
@@ -182,12 +276,40 @@ model Decision {
   @@map("decisions")
 }
 
+/// Immutable snapshots of decision state. Baseline rows capture only the
+/// state visible when this ledger was introduced, not earlier changes.
+model DecisionRevision {
+  tenantId           String   @map("tenant_id")
+  decisionId         String   @map("decision_id")
+  revision           Int
+  title              String
+  rationale          String?
+  ownerId            String?  @map("owner_id")
+  status             String
+  archivedFromStatus String?  @map("archived_from_status")
+  sourceRef          String?  @map("source_ref")
+  projectId          String?  @map("project_id")
+  storedBy           String?  @map("stored_by")
+  sessionRef         String?  @map("session_ref")
+  scopeType          String   @map("scope_type")
+  scopeId            String   @map("scope_id")
+  capturedAt         DateTime @default(now()) @map("captured_at")
+  captureKind        String   @default("write") @map("capture_kind")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@id([tenantId, decisionId, revision])
+  @@index([tenantId, capturedAt(sort: Desc)], map: "idx_decision_revisions_tenant_captured")
+  @@map("decision_revisions")
+}
+
 model Task {
   id         String
   tenantId   String    @map("tenant_id")
   title      String
   assigneeId String?   @map("assignee_id")
   status     String    @default("open")
+  revision   Int       @default(1)
   archivedFromStatus String? @map("archived_from_status")
   dueAt      DateTime? @map("due_at")
   sourceRef  String?   @map("source_ref")
@@ -208,6 +330,90 @@ model Task {
   @@index([tenantId, scopeType, scopeId], map: "idx_tasks_tenant_scope")
   @@index([searchTsv], type: Gin, map: "idx_tasks_tsv")
   @@map("tasks")
+}
+
+/// Immutable task snapshots. captureSeq is independent of the task's
+/// optimistic-concurrency revision so direct writes cannot erase history.
+model TaskRevision {
+  tenantId           String   @map("tenant_id")
+  taskId             String   @map("task_id")
+  captureSeq         Int      @map("capture_seq")
+  taskRevision       Int      @map("task_revision")
+  title              String
+  assigneeId         String?  @map("assignee_id")
+  status             String
+  archivedFromStatus String?  @map("archived_from_status")
+  dueAt              DateTime? @map("due_at")
+  sourceRef          String?  @map("source_ref")
+  projectId          String?  @map("project_id")
+  storedBy           String?  @map("stored_by")
+  sessionRef         String?  @map("session_ref")
+  scopeType          String   @map("scope_type")
+  scopeId            String   @map("scope_id")
+  capturedAt         DateTime @default(now()) @map("captured_at")
+  captureKind        String   @default("write") @map("capture_kind")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@id([tenantId, taskId, captureSeq])
+  @@index([tenantId, capturedAt(sort: Desc)], map: "idx_task_revisions_tenant_captured")
+  @@map("task_revisions")
+}
+
+/// Atomic receipt for an MCP task mutation. Retried operation keys cannot
+/// rewrite newer task state after the original transaction commits.
+model TaskOperation {
+  tenantId     String   @map("tenant_id")
+  operationKey String   @map("operation_key")
+  taskId       String   @map("task_id")
+  actorId      String   @map("actor_id")
+  payloadHash  String   @map("payload_hash")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+
+  @@id([tenantId, operationKey])
+  @@index([tenantId, taskId], map: "idx_task_operations_tenant_task")
+  @@map("task_operations")
+}
+
+model ContinuityOperation {
+  tenantId      String   @map("tenant_id")
+  operationKey  String   @map("operation_key")
+  principalType String   @map("principal_type")
+  principalId   String   @map("principal_id")
+  action        String
+  targetType    String   @map("target_type")
+  targetId      String   @map("target_id")
+  payloadHash   String   @map("payload_hash")
+  resultJson    Json     @map("result_json")
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@id([tenantId, operationKey])
+  @@index([tenantId, targetType, targetId], map: "idx_continuity_operations_target")
+  @@map("continuity_operations")
+}
+
+model ContinuityOutbox {
+  id          String    @id
+  tenantId    String    @map("tenant_id")
+  queueName   String    @map("queue_name")
+  jobKey      String    @map("job_key")
+  payloadJson Json      @map("payload_json")
+  status      String    @default("pending")
+  attempts    Int       @default(0)
+  availableAt DateTime  @default(now()) @map("available_at")
+  sentAt      DateTime? @map("sent_at")
+  lastError   String?   @map("last_error")
+  createdAt   DateTime  @default(now()) @map("created_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, queueName, jobKey])
+  @@index([status, availableAt], map: "idx_continuity_outbox_ready")
+  @@map("continuity_outbox")
 }
 
 model Entity {
@@ -293,7 +499,7 @@ model VectorRecord {
   tenant Tenant @relation(fields: [tenantId], references: [id])
 
   @@index([tenantId], map: "idx_vector_records_tenant")
-  @@index([tenantId, sourceTable, sourceId], map: "idx_vector_records_tenant_source")
+  @@unique([tenantId, sourceTable, sourceId], map: "idx_vector_records_tenant_source")
   @@map("vector_records")
 }
 
@@ -306,10 +512,14 @@ model EventLog {
   workflowId     String?  @map("workflow_id")
   entityId       String?  @map("entity_id")
   eventType      String   @map("event_type")
+  kind           String?  @map("kind")
+  operationKey   String?  @map("operation_key")
   actorId        String?  @map("actor_id")
   agentId        String?  @map("agent_id")
   sourceType     String?  @map("source_type")
   sourceRef      String?  @map("source_ref")
+  resourceType   String?  @map("resource_type")
+  resourceId     String?  @map("resource_id")
   payloadJson    Json     @default("{}") @map("payload_json")
   provenanceJson Json     @default("{}") @map("provenance_json")
   idempotencyKey String   @map("idempotency_key")
@@ -325,8 +535,10 @@ model EventLog {
   evidenceState  EvidenceState[]
 
   @@unique([tenantId, idempotencyKey])
+  @@index([tenantId, operationKey], map: "idx_event_log_tenant_operation")
   @@index([tenantId, scopeType, scopeId, createdAt(sort: Desc)], map: "idx_event_log_tenant_scope_created")
   @@index([tenantId, eventType, createdAt(sort: Desc)], map: "idx_event_log_tenant_event_type_created")
+  @@index([tenantId, resourceType, resourceId], map: "idx_event_log_tenant_resource")
   @@index([tenantId, agentId, createdAt(sort: Desc)], map: "idx_event_log_tenant_agent_created")
   @@index([searchTsv], type: Gin, map: "idx_event_log_tsv")
   @@map("event_log")
@@ -347,6 +559,7 @@ model EventLink {
 
   @@unique([tenantId, eventId, linkType, targetRef])
   @@index([tenantId, eventId, createdAt(sort: Desc)], map: "idx_event_links_tenant_event")
+  @@index([tenantId, targetRef, createdAt(sort: Desc), id(sort: Desc)], map: "idx_event_links_tenant_target_created")
   @@map("event_links")
 }
 
@@ -367,6 +580,26 @@ model WorkingState {
   @@map("working_state")
 }
 
+// One projection boundary per scope version. Migration-time rows are
+// baselines: they establish a starting point, not missing prior history.
+model WorkingStateRevision {
+  tenantId      String   @map("tenant_id")
+  scopeType     String   @map("scope_type")
+  scopeId       String   @map("scope_id")
+  stateKey      String   @map("state_key")
+  version       BigInt
+  sourceEventId String?  @map("source_event_id")
+  operationKey  String?  @map("operation_key")
+  capturedAt    DateTime @default(now()) @map("captured_at")
+  captureKind   String   @default("write") @map("capture_kind")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@id([tenantId, scopeType, scopeId, stateKey, version])
+  @@index([tenantId, operationKey], map: "idx_working_state_revisions_tenant_operation")
+  @@map("working_state_revisions")
+}
+
 model Convention {
   id         String   @id
   tenantId   String   @map("tenant_id")
@@ -379,17 +612,45 @@ model Convention {
   key        String
   value      String
   source     String
+  archivedAt DateTime? @map("archived_at")
   updatedAt  DateTime @default(now()) @updatedAt @map("updated_at")
+  commitOrder BigInt @default(0) @map("commit_order")
 
   tenant Tenant @relation(fields: [tenantId], references: [id])
 
-  @@unique([tenantId, scopeType, scopeId, key])
+  @@unique([tenantId, scopeType, scopeId, key, source])
   @@index([tenantId, scopeType, scopeId, category, updatedAt(sort: Desc)], map: "idx_conventions_tenant_scope_category")
+  @@index([tenantId, archivedAt], map: "idx_conventions_tenant_archived")
   @@map("conventions")
 }
 
+model ConventionRevision {
+  tenantId     String   @map("tenant_id")
+  conventionId String   @map("convention_id")
+  captureSeq   Int      @map("capture_seq")
+  scopeType    String   @map("scope_type")
+  scopeId      String   @map("scope_id")
+  projectId    String?  @map("project_id")
+  workflowId   String?  @map("workflow_id")
+  entityId     String?  @map("entity_id")
+  category     String?
+  key          String
+  value        String
+  source       String
+  archivedAt   DateTime? @map("archived_at")
+  updatedAt    DateTime @map("updated_at")
+  capturedAt   DateTime @default(now()) @map("captured_at")
+  captureKind  String   @default("write") @map("capture_kind")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@id([tenantId, conventionId, captureSeq])
+  @@index([tenantId, capturedAt(sort: Desc)], map: "idx_convention_revisions_tenant_captured")
+  @@map("convention_revisions")
+}
+
 model Commitment {
-  id            String    @id
+  id            String
   tenantId      String    @map("tenant_id")
   scopeType     String    @map("scope_type")
   scopeId       String    @map("scope_id")
@@ -407,6 +668,7 @@ model Commitment {
 
   tenant Tenant @relation(fields: [tenantId], references: [id])
 
+  @@id([tenantId, id])
   @@index([tenantId, scopeType, scopeId, status, updatedAt(sort: Desc)], map: "idx_commitments_tenant_scope_status")
   @@map("commitments")
 }
@@ -421,6 +683,10 @@ model ProjectionJob {
   availableAt  DateTime  @default(now()) @map("available_at")
   startedAt    DateTime? @map("started_at")
   finishedAt   DateTime? @map("finished_at")
+  factProjectionTracked Boolean @default(true) @map("fact_projection_tracked")
+  factProjectedAt DateTime? @map("fact_projected_at")
+  decisionProjectionTracked Boolean @default(true) @map("decision_projection_tracked")
+  decisionProjectedAt DateTime? @map("decision_projected_at")
   createdAt    DateTime  @default(now()) @map("created_at")
   updatedAt    DateTime  @default(now()) @updatedAt @map("updated_at")
 
@@ -580,6 +846,7 @@ model RefreshToken {
   id            String   @id @default(uuid())
   userId        String   @map("user_id")
   tenantId      String   @map("tenant_id")
+  sessionId     String?  @map("session_id")
   // null for direct browser logins, set for OAuth-issued tokens.
   oauthClientId String?  @map("oauth_client_id")
   scopes        String[] @default([])
@@ -593,6 +860,7 @@ model RefreshToken {
   oauthClient OAuthClient? @relation(fields: [oauthClientId], references: [id], onDelete: Cascade)
 
   @@index([oauthClientId], map: "idx_refresh_tokens_client")
+  @@index([sessionId], map: "idx_refresh_tokens_session")
   @@map("refresh_tokens")
 }
 
@@ -808,6 +1076,7 @@ model SyncedDocument {
   artifactId       String    @map("artifact_id")
   syncedAt         DateTime  @default(now()) @map("synced_at")
   deletedAt        DateTime? @map("deleted_at")
+  generation       String?
 
   tenant   Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   syncRoot SyncRoot @relation(fields: [syncRootId], references: [id], onDelete: Cascade)

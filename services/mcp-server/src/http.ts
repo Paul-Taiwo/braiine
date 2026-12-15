@@ -3,9 +3,12 @@ import express, { type Request, type Response, type NextFunction } from "express
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { authenticate, AuthError, type RequestLike } from "@one-brain/auth-middleware";
 import type { Claims } from "@one-brain/contracts";
+import { prisma } from "@one-brain/ingest-service";
+import { isAccessSessionActive } from "@one-brain/db";
 import { buildMcpServer, loadClaims, SERVER_NAME, SERVER_VERSION } from "./mcp-server.js";
 import { buildCaptureHook } from "./capture.js";
 import { isHookToken, verifyHookToken, toClaims as hookTokenToClaims, recordHookTokenUsage } from "./hook-auth/index.js";
+import { bindHttpAccess } from "./access.js";
 
 type AuthedRequest = Request & { mcpClaims?: Claims };
 
@@ -33,6 +36,27 @@ function resolveClaims(req: Request): Claims {
   return reqLike.auth;
 }
 
+async function validateHttpClaims(claims: Claims): Promise<Claims> {
+  if (claims.session_id) {
+    if (!(await isAccessSessionActive(prisma, claims.sub, claims.session_id))) {
+      throw new AuthError("Login session was revoked", "UNAUTHORIZED_SCOPE", 401);
+    }
+  }
+  const memberships = await prisma.userTenantMembership.findMany({
+    where: { userId: claims.sub },
+    select: { tenantId: true, role: true, tenant: { select: { isPersonal: true } } }
+  });
+  const membership = memberships.find((row) => row.tenantId === claims.tenant_id);
+  if (!membership) throw new AuthError("Workspace access was revoked", "UNAUTHORIZED_SCOPE", 401);
+  const personalMembership = memberships.find((row) => row.tenantId === claims.personal_tenant_id);
+  return bindHttpAccess({
+    ...claims,
+    roles: [membership.role],
+    personal_tenant_id: personalMembership?.tenant.isPersonal ? claims.personal_tenant_id : undefined
+  }, memberships.map((row) => ({ tenantId: row.tenantId, role: row.role,
+    isPersonal: row.tenant.isPersonal })));
+}
+
 function buildWwwAuthenticate(req: Request, errorCode?: string): string {
   const resourceMetadataUrl = `${getResourceUrl(req)}/.well-known/oauth-protected-resource`;
   const parts = [`Bearer realm="mcp"`, `resource_metadata="${resourceMetadataUrl}"`];
@@ -52,7 +76,7 @@ async function authMiddleware(req: AuthedRequest, res: Response, next: NextFunct
         res.status(401).json({ jsonrpc: "2.0", id: null, error: { code: -32001, message: 'Invalid hook token' } });
         return;
       }
-      req.mcpClaims = hookTokenToClaims(verified);
+      req.mcpClaims = await validateHttpClaims(hookTokenToClaims(verified));
       recordHookTokenUsage(
         verified.id,
         typeof req.ip === "string" ? req.ip : undefined,
@@ -60,15 +84,17 @@ async function authMiddleware(req: AuthedRequest, res: Response, next: NextFunct
       );
       next();
       return;
-    } catch {
+    } catch (error) {
       res.setHeader('WWW-Authenticate', buildWwwAuthenticate(req, 'invalid_token'));
-      res.status(500).json({ jsonrpc: "2.0", id: null, error: { code: -32001, message: 'Hook token verification failed' } });
+      const status = error instanceof AuthError ? error.status : 500;
+      res.status(status).json({ jsonrpc: "2.0", id: null, error: { code: -32001, message: status === 401 ? 'Workspace access was revoked' : 'Hook token verification failed' } });
       return;
     }
   }
 
   try {
-    req.mcpClaims = resolveClaims(req);
+    const claims = resolveClaims(req);
+    req.mcpClaims = process.env.JWT_SECRET ? await validateHttpClaims(claims) : claims;
     next();
   } catch (error) {
     const status = error instanceof AuthError ? error.status : 401;
@@ -122,8 +148,8 @@ export function createHttpApp(): express.Express {
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
 
     res.on("close", () => {
-      transport.close().catch(() => {});
-      server.close().catch(() => {});
+      transport.close().catch((error: unknown) => console.error("[mcp] transport close failed", error));
+      server.close().catch((error: unknown) => console.error("[mcp] server close failed", error));
     });
 
     try {

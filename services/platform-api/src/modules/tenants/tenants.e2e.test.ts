@@ -80,6 +80,16 @@ afterAll(async () => {
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
+describe("create organization", () => {
+  it("seeds the starter conventions in the new organization", async () => {
+    const owner = await makeUser("org-starters");
+    const { id } = await tenantsService.createOrganization(owner.userId, "Starter org");
+    expect((await rawPrisma.convention.findMany({ where: { tenantId: id, scopeType: "org", scopeId: id },
+      select: { key: true } })).map((convention) => convention.key).sort())
+      .toEqual(["facts.store_outcomes", "handoff.always_store", "resume.call_first"]);
+  });
+});
+
 describe("tenant invites", () => {
   it("owner invites by email → TenantInvite created", async () => {
     const owner = await makeUser("invite-owner");

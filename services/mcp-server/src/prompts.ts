@@ -1,5 +1,7 @@
 import type { Claims } from "@one-brain/contracts";
-import { loadSkill, prisma } from "@one-brain/ingest-service";
+import { loadSkill, prisma, type SkillAccess } from "@one-brain/ingest-service";
+import { accessibleTenantIds } from "./access.js";
+import { loadHiddenByTenant, skillAccessFor, visibleSkillFoldersWhere } from "./skill-access.js";
 
 export const SKILL_PROMPT_PREFIX = "brain/";
 
@@ -8,6 +10,8 @@ export type SkillPromptInfo = {
   description: string | null;
   arguments: Array<{ name: string; description?: string; required?: boolean }>;
   folderId: string;
+  tenantId: string;
+  access: SkillAccess;
   skillSlug: string;
 };
 
@@ -20,35 +24,15 @@ function slugify(name: string): string {
     .slice(0, 64);
 }
 
-function tenantIdsForClaims(claims: Claims): string[] {
-  const ids = [claims.tenant_id];
-  if (claims.personal_tenant_id && claims.personal_tenant_id !== claims.tenant_id) {
-    ids.push(claims.personal_tenant_id);
-  }
-  return ids;
-}
-
-function isSkillVisibleTo(
-  folder: { scopeType: string; scopeId: string; createdBy: string; tenantId: string },
-  claims: Claims,
-): boolean {
-  if (claims.personal_tenant_id && folder.tenantId === claims.personal_tenant_id) return true;
-  if (folder.scopeType === "org") return true;
-  if (folder.scopeType === "individual") return folder.scopeId === claims.sub || folder.createdBy === claims.sub;
-  return false;
-}
-
 export async function listSkillPrompts(claims: Claims): Promise<SkillPromptInfo[]> {
-  const folders = await prisma.knowledgeFolder.findMany({
-    where: {
-      tenantId: { in: tenantIdsForClaims(claims) },
-      folderKind: "skills",
-      parentId: null,
-    },
+  const accessible = await accessibleTenantIds(claims);
+  const tenantIds = [claims.tenant_id, claims.personal_tenant_id]
+    .filter((id): id is string => !!id && accessible.includes(id));
+  const hiddenByTenant = await loadHiddenByTenant(tenantIds, claims);
+  const visible = await prisma.knowledgeFolder.findMany({
+    where: visibleSkillFoldersWhere(claims, hiddenByTenant),
     orderBy: { updatedAt: "desc" },
   });
-
-  const visible = folders.filter((f) => isSkillVisibleTo(f, claims));
 
   const infos: SkillPromptInfo[] = [];
   for (const folder of visible) {
@@ -57,7 +41,7 @@ export async function listSkillPrompts(claims: Claims): Promise<SkillPromptInfo[
     let args: SkillPromptInfo["arguments"] = [];
     let description: string | null = folder.description;
     try {
-      const loaded = await loadSkill(folder.tenantId, folder.id);
+      const loaded = await loadSkill(folder.tenantId, folder.id, skillAccessFor(claims, hiddenByTenant.get(folder.tenantId)!));
       args = loaded.meta.arguments ?? [];
       description = loaded.description ?? folder.description;
     } catch {
@@ -68,6 +52,8 @@ export async function listSkillPrompts(claims: Claims): Promise<SkillPromptInfo[
       description,
       arguments: args,
       folderId: folder.id,
+      tenantId: folder.tenantId,
+      access: skillAccessFor(claims, hiddenByTenant.get(folder.tenantId)!),
       skillSlug: slug,
     });
   }
@@ -97,7 +83,7 @@ export async function getSkillPrompt(
     throw new Error(`Skill prompt not found: ${promptName}`);
   }
 
-  const skill = await loadSkill(claims.tenant_id, match.folderId);
+  const skill = await loadSkill(match.tenantId, match.folderId, match.access);
 
   const argLines =
     args && Object.keys(args).length > 0

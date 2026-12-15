@@ -4,7 +4,15 @@
  * injection, resource exhaustion, confidence poisoning.
  */
 import { describe, expect, it } from "vitest";
-import { dispatchToolCall } from "./index.js";
+import { randomUUID } from "node:crypto";
+import { prisma } from "@one-brain/ingest-service";
+import { dispatchToolCall as dispatchToolCallRaw } from "./index.js";
+import { ensureTestMembership } from "./test-membership.js";
+
+async function dispatchToolCall(...args: Parameters<typeof dispatchToolCallRaw>): ReturnType<typeof dispatchToolCallRaw> {
+  await ensureTestMembership(args[2].claims);
+  return dispatchToolCallRaw(...args);
+}
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -16,7 +24,7 @@ function makeClaims(overrides: Partial<{
 }> = {}) {
   const tenantId = overrides.tenant_id ?? "sec-tenant-a";
   return {
-    sub: "actor-a", tenant_id: tenantId, personal_tenant_id: tenantId, roles: ["member"],
+    sub: "actor-a", tenant_id: tenantId, personal_tenant_id: tenantId, roles: ["owner"],
     scopes: ["brain.read", "brain.write"],
     exp: Math.floor(Date.now() / 1000) + 3600,
     iat: Math.floor(Date.now() / 1000),
@@ -715,6 +723,139 @@ describe("confidence floor on writes", () => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe("IDOR: fact_history scope isolation", () => {
+  it("rejects a stringified write scope instead of silently storing privately", async () => {
+    const suffix = randomUUID();
+    const tenantId = `tenant-string-scope-${suffix}`;
+    const id = `fact-string-scope-${suffix}`;
+    const claims = makeClaims({ tenant_id: tenantId, sub: "actor-a" });
+    const error = await shouldThrow(() => dispatch({
+      tool: "brain_upsert_fact",
+      input: { id, tenantId, key: `scope.${suffix}`,
+        valueJson: { value: "must-not-store" },
+        scope: JSON.stringify({ scopeType: "org", scopeId: tenantId }) }
+    }, claims));
+    expect(error.message).toContain("Scope must be an object");
+    expect(await prisma.fact.findUnique({ where: { tenantId_id: { tenantId, id } } })).toBeNull();
+  });
+
+  it("rejects cross-project fact supersession without changing the source fact", async () => {
+    const suffix = randomUUID();
+    const tenantId = `tenant-fact-link-${suffix}`;
+    const claims = makeClaims({ tenant_id: tenantId, sub: "actor-a" });
+    const sourceId = `fact-source-${suffix}`;
+    await dispatch({
+      tool: "brain_upsert_fact",
+      input: { id: sourceId, tenantId, key: `policy.${suffix}`,
+        valueJson: { value: "project-b-policy" }, confidence: 0.99,
+        scope: { scopeType: "org", scopeId: tenantId, projectId: `project-b-${suffix}` } }
+    }, claims);
+    const error = await shouldThrow(() => dispatch({
+      tool: "brain_upsert_fact",
+      input: { id: `fact-target-${suffix}`, tenantId, key: `policy.${suffix}`,
+        valueJson: { value: "project-a-policy" }, confidence: 0.99,
+        linkedFactId: sourceId, linkKind: "supersedes",
+        scope: { scopeType: "org", scopeId: tenantId, projectId: `project-a-${suffix}` } }
+    }, claims));
+    expect(error).toMatchObject({ code: "FACT_LINK_SCOPE_CONFLICT" });
+    expect(await prisma.fact.findUniqueOrThrow({ where: { tenantId_id: { tenantId, id: sourceId } } }))
+      .toMatchObject({ validUntil: null });
+    expect(await prisma.fact.findUnique({
+      where: { tenantId_id: { tenantId, id: `fact-target-${suffix}` } }
+    })).toBeNull();
+  });
+
+  it("does not let another actor's private fact suppress a same-key write", async () => {
+    const suffix = randomUUID();
+    const tenantId = `tenant-fact-confidence-${suffix}`;
+    const key = `private.${suffix}`;
+    const otherClaims = makeClaims({ tenant_id: tenantId, sub: "actor-b" });
+    const ownClaims = makeClaims({ tenant_id: tenantId, sub: "actor-a" });
+    await dispatch({
+      tool: "brain_upsert_fact",
+      input: { id: `fact-other-${suffix}`, tenantId, key,
+        valueJson: { value: "other-actor-secret" }, confidence: 0.99,
+        scope: { scopeType: "individual", scopeId: "actor-b" } }
+    }, otherClaims);
+    await dispatch({
+      tool: "brain_upsert_fact",
+      input: { id: `fact-own-${suffix}`, tenantId, key,
+        valueJson: { value: "own-independent-fact" }, confidence: 0.5,
+        scope: { scopeType: "individual", scopeId: "actor-a" } }
+    }, ownClaims);
+    expect(await prisma.fact.findUnique({
+      where: { tenantId_id: { tenantId, id: `fact-own-${suffix}` } }
+    })).toMatchObject({ valueJson: { value: "own-independent-fact" }, validUntil: null });
+  });
+
+  it("does not traverse a supersedes ID into another tenant", async () => {
+    const suffix = randomUUID();
+    const ownTenantId = `tenant-history-own-${suffix}`;
+    const otherTenantId = `tenant-history-other-${suffix}`;
+    const leakedId = `fact-shared-${suffix}`;
+    const ownClaims = makeClaims({ tenant_id: ownTenantId, sub: "actor-a" });
+    const otherClaims = makeClaims({ tenant_id: otherTenantId, sub: "actor-b" });
+    const ownScope = { scopeType: "org" as const, scopeId: ownTenantId, projectId: `project-${suffix}` };
+
+    await dispatch({
+      tool: "brain_upsert_fact",
+      input: { id: leakedId, tenantId: otherTenantId, key: `secret.${suffix}`,
+        valueJson: { value: "other-tenant-private-value" }, confidence: 0.99,
+        scope: { scopeType: "individual", scopeId: "actor-b", projectId: ownScope.projectId } }
+    }, otherClaims);
+    await dispatch({
+      tool: "brain_upsert_fact",
+      input: { id: `fact-own-${suffix}`, tenantId: ownTenantId, key: `history.${suffix}`,
+        valueJson: { value: "own-current-value" }, confidence: 0.99,
+        scope: ownScope }
+    }, ownClaims);
+    // Simulate a legacy or corrupted cross-tenant link to test the read guard.
+    await prisma.fact.update({
+      where: { tenantId_id: { tenantId: ownTenantId, id: `fact-own-${suffix}` } },
+      data: { linkedFactId: leakedId, linkKind: "supersedes", supersedesFactId: leakedId }
+    });
+
+    const result = await dispatch({
+      tool: "brain_fact_history",
+      input: { tenantId: ownTenantId, actorId: "actor-a", factKey: `history.${suffix}`, scope: ownScope }
+    }, ownClaims);
+    const history = (result.output as { history: Array<{ id: string }> }).history;
+    expect(history.map((fact) => fact.id)).toEqual([`fact-own-${suffix}`]);
+    expect(JSON.stringify(result.output)).not.toContain("other-tenant-private-value");
+  });
+
+  it("does not traverse a supersedes ID into another project", async () => {
+    const suffix = randomUUID();
+    const tenantId = `tenant-history-project-${suffix}`;
+    const claims = makeClaims({ tenant_id: tenantId, sub: "actor-a" });
+    const projectA = `project-a-${suffix}`;
+    const projectB = `project-b-${suffix}`;
+    const hiddenId = `fact-hidden-${suffix}`;
+    await dispatch({
+      tool: "brain_upsert_fact",
+      input: { id: hiddenId, tenantId, key: `hidden.${suffix}`,
+        valueJson: { value: "project-b-secret-value" }, confidence: 0.99,
+        scope: { scopeType: "org", scopeId: tenantId, projectId: projectB } }
+    }, claims);
+    await dispatch({
+      tool: "brain_upsert_fact",
+      input: { id: `fact-visible-${suffix}`, tenantId, key: `visible.${suffix}`,
+        valueJson: { value: "project-a-current-value" }, confidence: 0.99,
+        scope: { scopeType: "org", scopeId: tenantId, projectId: projectA } }
+    }, claims);
+    await prisma.fact.update({
+      where: { tenantId_id: { tenantId, id: `fact-visible-${suffix}` } },
+      data: { linkedFactId: hiddenId, linkKind: "supersedes", supersedesFactId: hiddenId }
+    });
+    const result = await dispatch({
+      tool: "brain_fact_history",
+      input: { tenantId, actorId: "actor-a", factKey: `visible.${suffix}`,
+        scope: { scopeType: "org", scopeId: tenantId, projectId: projectA } }
+    }, claims);
+    expect((result.output as { history: Array<{ id: string }> }).history.map((fact) => fact.id))
+      .toEqual([`fact-visible-${suffix}`]);
+    expect(JSON.stringify(result.output)).not.toContain("project-b-secret-value");
+  });
+
   it("actor-b cannot read actor-a's individual fact via fact_history key lookup", async () => {
     const tenantId = `sec-fh-${Date.now()}`;
     const claimsA = makeClaims({ tenant_id: tenantId, sub: "actor-a" });

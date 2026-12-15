@@ -3,7 +3,8 @@ import { performance } from "node:perf_hooks";
 import { execSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
-import { insertMemoryEvent, pool, upsertDecision, upsertFact, upsertTask } from "../../services/ingest-service/src/db.js";
+import { insertMemoryEvent, pool } from "../../services/ingest-service/src/db.js";
+import { upsertDecision, upsertFact, upsertTask } from "../../packages/continuity-writes/src/test-fixtures.js";
 import { dispatchToolCall } from "../../services/mcp-server/src/index.js";
 import { hybridRetrieve } from "../../packages/memory-core/src/index.js";
 

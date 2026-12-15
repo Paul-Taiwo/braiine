@@ -1,4 +1,5 @@
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
 import { Body, Controller, Delete, Get, Param, Patch, Post, Req, Res, UseGuards } from '@nestjs/common';
 import type { Response } from 'express';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard.js';
@@ -115,6 +116,7 @@ export class SettingsController {
   })
   @ApiBearerAuth('access-token')
   @Post('hook-tokens/:id/rotate')
+  @Throttle({ default: { ttl: 60000, limit: 5 } })
   rotateHookToken(@Param('id') id: string, @Req() req: RequestWithAuthContext) {
     return this.settingsService.rotateHookToken(req.sessionUser!.id, id);
   }

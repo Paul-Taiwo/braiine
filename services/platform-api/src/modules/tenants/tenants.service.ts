@@ -6,6 +6,7 @@ import {
   Logger,
 } from '@nestjs/common';
 import { PLAN_LIMITS, trialEndDate } from '@one-brain/billing';
+import { createTenant, deleteTenant } from '@one-brain/continuity-writes';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { PrismaService } from '../../infra/prisma/prisma.service.js';
 import { EmailService } from '../auth/email/email.service.js';
@@ -22,14 +23,10 @@ export class TenantsService {
 
   async createOrganization(userId: string, name: string): Promise<{ id: string; name: string }> {
     const tenantId = randomUUID();
-    await this.prisma.client.$transaction([
-      this.prisma.client.tenant.create({
-        data: { id: tenantId, name, isPersonal: false, trialEndsAt: trialEndDate() },
-      }),
-      this.prisma.client.userTenantMembership.create({
-        data: { userId, tenantId, role: 'owner' },
-      }),
-    ]);
+    await this.prisma.client.$transaction(async (tx) => {
+      await createTenant(tx, { id: tenantId, name, isPersonal: false, trialEndsAt: trialEndDate() });
+      await tx.userTenantMembership.create({ data: { userId, tenantId, role: 'owner' } });
+    });
     return { id: tenantId, name };
   }
 
@@ -59,7 +56,7 @@ export class TenantsService {
     if (!tenant || tenant.isPersonal) {
       throw new BadRequestException('Cannot delete a personal workspace');
     }
-    await this.prisma.client.tenant.delete({ where: { id: tenantId } });
+    await this.prisma.client.$transaction((tx) => deleteTenant(tx, tenantId));
     return { ok: true };
   }
 

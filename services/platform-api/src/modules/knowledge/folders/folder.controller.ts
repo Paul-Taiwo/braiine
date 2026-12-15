@@ -28,7 +28,7 @@ export class FolderController {
   @ApiBearerAuth('access-token')
   @Get(':id')
   getFolder(@Req() req: RequestWithAuthContext, @Param('id') id: string) {
-    return this.folderService.getFolder(req.sessionUser!.tenantId, id, req.sessionUser!.personalTenantId);
+    return this.folderService.getFolder(req.sessionUser!.tenantId, req.sessionUser!.id, id, req.sessionUser!.personalTenantId);
   }
 
   @ApiOperation({ summary: 'Create folder' })
@@ -36,9 +36,10 @@ export class FolderController {
   @Post()
   createFolder(
     @Req() req: RequestWithAuthContext,
-    @Body() body: { name: string; description?: string; folderKind: string; parentId?: string; scopeType?: string; scopeId?: string },
+    @Body() body: { name: string; description?: string; folderKind: string; parentId?: string;
+      scopeType?: string; scopeId?: string; operationId?: string },
   ) {
-    return this.folderService.createFolder(req.sessionUser!.tenantId, req.sessionUser!.id, body, req.sessionUser!.personalTenantId);
+    return this.folderService.createFolder(req.sessionUser!.tenantId, req.sessionUser!.id, body, req.sessionUser!.personalTenantId, req.sessionUser!.roles);
   }
 
   @ApiOperation({ summary: 'Update folder' })
@@ -47,9 +48,9 @@ export class FolderController {
   updateFolder(
     @Req() req: RequestWithAuthContext,
     @Param('id') id: string,
-    @Body() body: { name?: string; description?: string },
+    @Body() body: { name?: string; description?: string | null; operationId?: string },
   ) {
-    return this.folderService.updateFolder(req.sessionUser!.tenantId, id, body, req.sessionUser!.personalTenantId);
+    return this.folderService.updateFolder(req.sessionUser!.tenantId, req.sessionUser!.id, id, body, req.sessionUser!.personalTenantId, req.sessionUser!.roles);
   }
 
   @ApiOperation({
@@ -58,8 +59,10 @@ export class FolderController {
   })
   @ApiBearerAuth('access-token')
   @Delete(':id')
-  deleteFolder(@Req() req: RequestWithAuthContext, @Param('id') id: string) {
-    return this.folderService.deleteFolder(req.sessionUser!.tenantId, id, req.sessionUser!.personalTenantId);
+  deleteFolder(@Req() req: RequestWithAuthContext, @Param('id') id: string,
+    @Body() body?: { operationId?: string }) {
+    return this.folderService.deleteFolder(req.sessionUser!.tenantId, req.sessionUser!.id,
+      id, req.sessionUser!.personalTenantId, req.sessionUser!.roles, body?.operationId);
   }
 
   @ApiOperation({ summary: 'Move artifact into folder' })
@@ -68,9 +71,11 @@ export class FolderController {
   moveToFolder(
     @Req() req: RequestWithAuthContext,
     @Param('id') folderId: string,
-    @Body() body: { artifactId: string },
+    @Body() body: { artifactId: string; operationId?: string },
   ) {
-    return this.folderService.moveToFolder(req.sessionUser!.tenantId, body.artifactId, folderId, req.sessionUser!.personalTenantId);
+    return this.folderService.moveToFolder(req.sessionUser!.tenantId, req.sessionUser!.id,
+      body.artifactId, folderId, req.sessionUser!.personalTenantId,
+      req.sessionUser!.roles, body.operationId);
   }
 
   @ApiOperation({ summary: 'Unparent artifact', description: 'Removes an artifact from any folder (folderId → null).' })
@@ -78,8 +83,10 @@ export class FolderController {
   @Post('unparent')
   unparent(
     @Req() req: RequestWithAuthContext,
-    @Body() body: { artifactId: string },
+    @Body() body: { artifactId: string; operationId?: string },
   ) {
-    return this.folderService.moveToFolder(req.sessionUser!.tenantId, body.artifactId, null, req.sessionUser!.personalTenantId);
+    return this.folderService.moveToFolder(req.sessionUser!.tenantId, req.sessionUser!.id,
+      body.artifactId, null, req.sessionUser!.personalTenantId,
+      req.sessionUser!.roles, body.operationId);
   }
 }

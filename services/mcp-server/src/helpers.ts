@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { Claims, McpToolName, RetrievalProfile } from "@one-brain/contracts";
 import { McpToolError, type LifecycleContext } from "./types.js";
 
@@ -50,10 +50,24 @@ export function stableStringify(value: unknown): string {
 export function coerceIdentity(rawInput: unknown, claims: Claims): unknown {
   if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) return rawInput;
   const input = rawInput as Record<string, unknown>;
+  if (Object.hasOwn(input, "asOf") || Object.hasOwn(input, "as_of")) {
+    throw new McpToolError(
+      "AS_OF_UNSUPPORTED",
+      "Point-in-time queries are not supported. Current-state results must not be treated as historical snapshots."
+    );
+  }
   const tenantId = typeof input.tenantId === "string" && input.tenantId.length > 0 ? input.tenantId : claims.tenant_id;
   // actorId is the isolation principal — always the authenticated subject, never
   // a client-supplied value (which would let one user read another's private data).
-  return { ...input, tenantId, actorId: claims.sub };
+  // Ownership is also an authenticated identity field. Normalize it before
+  // lifecycle/idempotency keys are derived, so forged owners cannot create
+  // distinct receipts for otherwise identical writes.
+  return {
+    ...input,
+    tenantId,
+    actorId: claims.sub,
+    ...(Object.hasOwn(input, "storedBy") ? { storedBy: claims.sub } : {})
+  };
 }
 
 export function coerceScope(rawInput: unknown, fallbackActorId: string): unknown {
@@ -62,8 +76,11 @@ export function coerceScope(rawInput: unknown, fallbackActorId: string): unknown
   // fallbackActorId is the authenticated subject; ignore any client-supplied actorId.
   const actorId = fallbackActorId;
 
-  if (!input.scope || typeof input.scope !== "object" || Array.isArray(input.scope)) {
+  if (input.scope === undefined) {
     return { ...input, scope: { scopeType: "individual", scopeId: actorId } };
+  }
+  if (!input.scope || typeof input.scope !== "object" || Array.isArray(input.scope)) {
+    throw new McpToolError("INVALID_SCOPE", "Scope must be an object with scopeType and scopeId");
   }
 
   const raw = input.scope as Record<string, unknown>;
@@ -151,6 +168,6 @@ export function buildLifecycleKeys(tool: McpToolName, context: LifecycleContext,
   const correlationKey = createHash("sha256").update(seed).digest("hex").slice(0, 16);
   return {
     correlationKey,
-    idBase: `tool_call_${context.tenantId}_${context.actorId}_${context.scope.scopeType}_${context.scope.scopeId}_${tool}_${correlationKey}`
+    idBase: `tool_call_${context.tenantId}_${context.actorId}_${context.scope.scopeType}_${context.scope.scopeId}_${tool}_${correlationKey}_${randomUUID()}`
   };
 }

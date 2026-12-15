@@ -1,6 +1,7 @@
-import { embedText, toVectorLiteral, tokenize } from "@one-brain/embeddings";
+import { continuityNow } from "@one-brain/continuity-writes";
+import { embedQueryText, toVectorLiteral, tokenize } from "@one-brain/embeddings";
 import { ErrorCodes } from "@one-brain/contracts";
-import { prisma } from "@one-brain/db";
+import { eventResourceAclSql, eventResourceVisibilitySql, prisma, type EventResourceDenials } from "@one-brain/db";
 import type {
   DecisionRead,
   FactRead,
@@ -93,7 +94,7 @@ export function typedRecencyScore(updatedAt: string | undefined, type: Structure
   const at = toTimestamp(updatedAt);
   if (!at) return 0.25;
   const halfLifeDays = RECENCY_HALF_LIFE_DAYS[type];
-  const ageDays = Math.max(Date.now() - at, 0) / (1000 * 60 * 60 * 24);
+  const ageDays = Math.max(continuityNow().getTime() - at, 0) / (1000 * 60 * 60 * 24);
   const raw = Math.exp((-ageDays * Math.LN2) / halfLifeDays);
   return Number((raw * RECENCY_BOOST[type]).toFixed(4));
 }
@@ -173,9 +174,10 @@ export async function fetchFactsByIds(tenantId: string | string[], ids: string[]
   const rows = await prisma.fact.findMany({
     where: {
       tenantId: tenantWhere(tenantId), id: { in: ids },
-      OR: [{ validUntil: null }, { validUntil: { gt: new Date() } }],
+      OR: [{ validUntil: null }, { validUntil: { gt: continuityNow() } }],
       // Scope isolation: individual facts only visible to their owner
       AND: [
+        { OR: [{ validFrom: null }, { validFrom: { lte: continuityNow() } }] },
         {
           OR: [
             { scopeType: { not: "individual" } },
@@ -249,7 +251,8 @@ export async function buildBm25Hits(input: SearchInput): Promise<Array<{ id: str
       ON vr.tenant_id = f.tenant_id AND vr.source_table = 'facts' AND vr.source_id = f.id
     WHERE f.tenant_id = ANY(${tenantIds}::text[])
       AND (${projectId}::text IS NULL OR f.project_id = ${projectId})
-      AND (f.valid_until IS NULL OR f.valid_until > now())
+      AND (f.valid_from IS NULL OR f.valid_from <= ${continuityNow()})
+      AND (f.valid_until IS NULL OR f.valid_until > ${continuityNow()})
       AND (f.scope_type != 'individual' OR f.scope_id = ${input.actorId})
       AND to_tsvector('english', f.key || ' ' || COALESCE(f.value_json->>'value', '')) @@ websearch_to_tsquery('english', ${query})
     ORDER BY rank DESC
@@ -316,7 +319,7 @@ export async function graphTraversalExpand(
 
 // fetchTimeline stays as $queryRaw — it needs COALESCE + ILIKE across JSON and scope_id,
 // which is awkward to express with Prisma's typed query builder.
-export async function fetchTimeline(input: TimelineInput): Promise<TimelineOutput> {
+export async function fetchTimeline(input: TimelineInput, denials: EventResourceDenials = {}): Promise<TimelineOutput> {
   const pattern = `%${escapeLikePattern(input.target)}%`;
   // OR-tsquery over the target words → matches the GIN-indexed search_tsv (event_type +
   // payload summary/label/text/title). Replaces the old payload_json::text ILIKE full
@@ -341,6 +344,8 @@ export async function fetchTimeline(input: TimelineInput): Promise<TimelineOutpu
     WHERE tenant_id = ${input.tenantId}
       AND event_type NOT LIKE 'tool_call.%'
       AND (scope_type != 'individual' OR scope_id = ${input.actorId})
+      ${eventResourceAclSql(denials)}
+      ${eventResourceVisibilitySql(input.actorId)}
       AND (
         (${orTerms}::text IS NOT NULL AND search_tsv @@ to_tsquery('english', ${orTerms}))
         OR scope_id ILIKE ${pattern} ESCAPE '\\'
@@ -353,7 +358,7 @@ export async function fetchTimeline(input: TimelineInput): Promise<TimelineOutpu
 
 // buildVectorHits must stay as $queryRaw — uses the pgvector <=> cosine distance operator.
 export async function buildVectorHits(input: SearchInput): Promise<VectorHit[]> {
-  const rawVector = await embedText(input.query);
+  const rawVector = await embedQueryText(input.query);
   // A degenerate (all-zero) query vector makes pgvector's cosine distance NaN, which
   // poisons every downstream similarity and the score comparator. Skip vector search.
   if (!rawVector.some((v) => v !== 0)) return [];
@@ -407,27 +412,31 @@ export async function buildVectorHits(input: SearchInput): Promise<VectorHit[]> 
     })
     .filter((hit) => scopeMatches(hit.metadata, input.scope, undefined, hit.type));
 
-  // Scope isolation: filter out individual-scoped facts not owned by the requesting
-  // actor, and expired/superseded facts whose vector row still lingers.
-  const factIds = hits.filter((h) => h.type === "fact").map((h) => h.id);
-  if (factIds.length > 0) {
-    const scopeRows = await prisma.fact.findMany({
-      where: { id: { in: factIds }, tenantId: { in: tenantIds } },
-      select: { id: true, scopeType: true, scopeId: true, validUntil: true }
-    });
-    const now = Date.now();
-    const known = new Map(scopeRows.map((r) => [r.id, r]));
-    const blocked = new Set(
-      scopeRows
-        .filter(
-          (r) =>
-            (r.scopeType === "individual" && r.scopeId !== input.actorId) ||
-            (r.validUntil !== null && r.validUntil.getTime() <= now)
-        )
-        .map((r) => r.id)
-    );
-    // Drop fact hits whose row no longer exists (hard-deleted) or is blocked.
-    return hits.filter((h) => h.type !== "fact" || (known.has(h.id) && !blocked.has(h.id)));
-  }
-  return hits;
+  const idsOf = (type: VectorHit["type"]) => hits.filter((h) => h.type === type).map((h) => h.id);
+  const [factIds, decisionIds, taskIds] = [idsOf("fact"), idsOf("decision"), idsOf("task")];
+  const now = continuityNow();
+  const visibleToActor = { OR: [{ scopeType: { not: "individual" } }, { scopeId: input.actorId }] };
+  const select = { id: true };
+  const [facts, decisions, tasks] = await Promise.all([
+    factIds.length ? prisma.fact.findMany({ where: {
+      id: { in: factIds }, tenantId: { in: tenantIds },
+      AND: [
+        visibleToActor,
+        { OR: [{ validFrom: null }, { validFrom: { lte: now } }] },
+        { OR: [{ validUntil: null }, { validUntil: { gt: now } }] }
+      ]
+    }, select }) : Promise.resolve([]),
+    decisionIds.length ? prisma.decision.findMany({ where: {
+      id: { in: decisionIds }, tenantId: { in: tenantIds }, status: { not: "archived" }, ...visibleToActor
+    }, select }) : Promise.resolve([]),
+    taskIds.length ? prisma.task.findMany({ where: {
+      id: { in: taskIds }, tenantId: { in: tenantIds }, status: { not: "archived" }, ...visibleToActor
+    }, select }) : Promise.resolve([])
+  ]);
+  const visible = new Set([
+    ...facts.map((r) => `fact:${r.id}`),
+    ...decisions.map((r) => `decision:${r.id}`),
+    ...tasks.map((r) => `task:${r.id}`)
+  ]);
+  return hits.filter((h) => h.type === "event" || visible.has(`${h.type}:${h.id}`));
 }

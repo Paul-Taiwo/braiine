@@ -1,16 +1,11 @@
 import {
   McpToolRequestSchema,
   McpToolResponseSchema,
-  type McpToolName,
   type McpToolRequest,
   type McpToolResponse
 } from "@one-brain/contracts";
 import { DefaultPolicyEngine } from "@one-brain/policy-engine";
-import {
-  appendEventLog,
-  enqueueConsolidation,
-  recordPolicyTrace
-} from "@one-brain/ingest-service";
+import { recordPolicyTrace } from "@one-brain/ingest-service";
 import { detectPiiFindings, loadAclRules } from "./safety.js";
 import { McpToolError, type ToolRegistry, type DispatchOptions } from "./types.js";
 import { deriveLifecycleContext, buildLifecycleKeys, coerceIdentity } from "./helpers.js";
@@ -22,6 +17,7 @@ import { buildWriteHandlers } from "./handlers-write.js";
 
 export { McpToolError, type ToolRegistry, type DispatchOptions } from "./types.js";
 export { handleMcpRequest, buildMcpServer } from "./mcp-server.js";
+export { buildReadHandlers, buildWriteHandlers };
 
 export function buildDefaultRegistry(claims: import("@one-brain/contracts").Claims): ToolRegistry {
   return {
@@ -62,8 +58,8 @@ export async function dispatchToolCall(
       idempotencyBase: idBase,
       startedAt
     });
-  } catch {
-    // Best-effort capture should never fail tool execution.
+  } catch (error) {
+    console.error("[mcp] lifecycle start event failed", error);
   }
 
   try {
@@ -119,49 +115,8 @@ export async function dispatchToolCall(
           }
         }
       });
-    } catch {
-      // Best-effort capture should never fail tool execution.
-    }
-
-    const AUTO_CAPTURE_TOOLS = new Set<McpToolName>(["brain_upsert_fact", "brain_record_decision", "brain_record_task"]);
-    if (AUTO_CAPTURE_TOOLS.has(parsed.tool)) {
-      try {
-        const autoEventId = `auto_${correlationKey}`;
-        const inputRecord = parsed.input as Record<string, unknown>;
-        const label =
-          (typeof inputRecord.key === "string" ? inputRecord.key : null) ??
-          (typeof inputRecord.title === "string" ? inputRecord.title : null) ??
-          "unknown";
-        const summary = `${parsed.tool.replace("brain.", "")}: ${label}`;
-        await appendEventLog({
-          id: autoEventId,
-          tenantId: lifecycleContext.tenantId,
-          actorId: lifecycleContext.actorId,
-          agentId: lifecycleContext.agentId,
-          eventType: `auto.${parsed.tool.replace("brain.", "")}`,
-          sourceType: "mcp.auto",
-          sourceRef: `tool://${parsed.tool}`,
-          scope: lifecycleContext.scope,
-          payloadJson: {
-            tool: parsed.tool,
-            correlationKey,
-            summary,
-            label,
-            id: typeof inputRecord.id === "string" ? inputRecord.id : undefined,
-            projectId: lifecycleContext.scope.projectId ?? null
-          },
-          provenanceJson: {
-            auto: true,
-            correlationKey,
-            storedBy: lifecycleContext.actorId,
-            source: `tool://${parsed.tool}`
-          },
-          idempotencyKey: `auto_${correlationKey}`
-        });
-        await enqueueConsolidation({ tenantId: lifecycleContext.tenantId, eventId: autoEventId });
-      } catch {
-        // best-effort — never block the tool response
-      }
+    } catch (error) {
+      console.error("[mcp] lifecycle success event failed", error);
     }
 
     return McpToolResponseSchema.parse({
@@ -187,8 +142,8 @@ export async function dispatchToolCall(
           error: normalizeErrorPayload(normalized)
         }
       });
-    } catch {
-      // Best-effort capture should never fail tool execution.
+    } catch (error) {
+      console.error("[mcp] lifecycle failure event failed", error);
     }
 
     throw normalized;

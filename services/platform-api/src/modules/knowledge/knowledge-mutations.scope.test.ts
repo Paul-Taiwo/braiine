@@ -1,8 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { NotFoundException } from '@nestjs/common';
-import { assertScopeAccess } from './knowledge-mutations.js';
+import { BadRequestException, NotFoundException } from '@nestjs/common';
+import type { PrismaService } from '../../infra/prisma/prisma.service.js';
+import { assertScopeAccess, createKnowledgeItem } from './knowledge-mutations.js';
 
 describe('assertScopeAccess', () => {
+  it('requires a caller operation ID before creating an item', async () => {
+    await expect(createKnowledgeItem({} as PrismaService, 'tenant-x', 'user-a',
+      { type: 'fact', title: 'Preference' } as never)).rejects.toBeInstanceOf(BadRequestException);
+  });
   it('allows an org-scoped item for any requester', () => {
     expect(() => assertScopeAccess({ scopeType: 'org', scopeId: 'tenant-x' }, 'user-a')).not.toThrow();
   });

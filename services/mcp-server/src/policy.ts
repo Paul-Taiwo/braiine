@@ -1,7 +1,8 @@
 import type { Claims, McpToolName } from "@one-brain/contracts";
 import type { PolicyEngine } from "@one-brain/policy-engine";
+import { prisma } from "@one-brain/ingest-service";
 import { enforceToolAcl, loadAclRules, postFilterByAcl, redactDeep } from "./safety.js";
-import { isMemberOfTenant } from "./access.js";
+import { httpAccessRole, isMemberOfTenant } from "./access.js";
 import { McpToolError, TOOL_TO_SCOPE, resolveGrantedScope } from "./types.js";
 import { toRecord, extractTenantId } from "./helpers.js";
 
@@ -20,6 +21,16 @@ export async function enforceTenantAndPolicy(
   const tenantId = extractTenantId(input);
   if (!(await isMemberOfTenant(claims, tenantId))) {
     throw new McpToolError("TENANT_MISMATCH", "Input tenantId does not match authenticated tenant");
+  }
+
+  const resolvedRole = httpAccessRole(claims, tenantId);
+  if (resolvedRole) claims.roles = [resolvedRole];
+  else {
+    const membership = await prisma.userTenantMembership.findUnique({
+      where: { userId_tenantId: { userId: claims.sub, tenantId } },
+      select: { role: true }
+    });
+    if (membership) claims.roles = [membership.role];
   }
 
   const grantedScope = resolveGrantedScope(tool, claims.scopes ?? []);
@@ -85,6 +96,20 @@ export function applyPostFilters(tool: McpToolName, output: unknown, aclRules: A
     const record = toRecord(redacted);
     const events = Array.isArray(record.events) ? (record.events as Array<{ id: string }>) : [];
     return { ...record, events: postFilterByAcl(aclRules, "event", events) };
+  }
+
+  if (tool === "brain_decision_history") {
+    const record = toRecord(redacted);
+    const decisionId = typeof record.decisionId === "string" ? record.decisionId : "";
+    if (postFilterByAcl(aclRules, "decision", [{ id: decisionId }]).length === 0) {
+      return { ...record, history: [], nextBeforeRevision: null };
+    }
+  }
+
+  if (tool === "brain_fact_history") {
+    const record = toRecord(redacted);
+    const history = Array.isArray(record.history) ? record.history as Array<{ id: string }> : [];
+    return { ...record, history: postFilterByAcl(aclRules, "fact", history) };
   }
 
   if (tool === "brain_context_packet") {

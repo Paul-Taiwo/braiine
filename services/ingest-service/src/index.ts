@@ -8,28 +8,32 @@ export {
   listConventions,
   queryMemoryEvents,
   recordFeedback,
-  recordPolicyTrace,
-  upsertDecision,
-  upsertFact,
-  upsertTask
+  recordPolicyTrace
 } from "./db.js";
 
 export { enqueueConsolidation, getProjectionFreshnessLagMs, getProjectionQueueStats, processConsolidationQueue } from "./consolidator.js";
 export { extractFromText, type ExtractedItemSets } from "./ingest.js";
 export {
+  artifactMetadata,
+  queueLegacyArtifactStorageCleanup,
+  canReadArtifact,
   createArtifact,
-  indexArtifactChunks,
+  isHiddenArtifact,
+  isHiddenFolder,
   listArtifacts,
   loadSkill,
   parseSkillFrontmatter,
   parseSkillFrontmatterRaw,
+  pendingArtifactStorageDeletes,
   readArtifact,
   readSkillFile
 } from "./artifact.js";
-export type { LoadedSkill, ParsedSkillFrontmatter, ParsedSkillMeta, SkillManifestEntry } from "./artifact.js";
+export type { HiddenResources, LoadedSkill, SkillAccess, ParsedSkillFrontmatter, ParsedSkillMeta, SkillManifestEntry } from "./artifact.js";
 export { extractText, isSupportedMimeType, mimeTypeFromExtension, SUPPORTED_MIME_TYPES, type SupportedMimeType } from "./text-extractor.js";
-export { createUploadQueue, startUploadWorker, UPLOAD_QUEUE_NAME, type UploadJobData } from "./upload-queue.js";
+export { createUploadQueue, processUploadJob, startUploadWorker, writeUploadExtractedClaims,
+  UPLOAD_QUEUE_NAME, type UploadJobData } from "./upload-queue.js";
 export { runSyncRoot, CONNECTOR_FACT_CONFIDENCE_CAP, type SyncResult } from "./connector-sync.js";
+export { connectorClaimFingerprint } from "./connector-claims.js";
 export {
   CONNECTOR_SYNC_QUEUE_NAME,
   RECONCILE_STALE_MS,
@@ -40,6 +44,7 @@ export {
   registerBuiltinAdapters,
   type ConnectorSyncJobData
 } from "./connector-queue.js";
+export { loadConnectionCredentials } from "./connector-credentials.js";
 export {
   ARTIFACT_INDEX_QUEUE_NAME,
   createArtifactIndexQueue,

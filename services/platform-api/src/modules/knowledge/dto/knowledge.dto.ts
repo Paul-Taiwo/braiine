@@ -1,5 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsObject, IsOptional, IsString } from 'class-validator';
+import { IsArray, IsInt, IsNotEmpty, IsObject, IsOptional, IsString, Min, ValidateNested } from 'class-validator';
+import { Type } from 'class-transformer';
 
 export type KnowledgeItemDto = {
   id: string;
@@ -12,6 +13,18 @@ export type KnowledgeItemDto = {
   createdAt: string;
   updatedAt: string;
   metadata: Record<string, unknown>;
+};
+
+export type KnowledgeSearchSection = 'skills' | 'docs' | 'data' | 'synced';
+
+export type KnowledgeSearchItemDto = KnowledgeItemDto & {
+  section: KnowledgeSearchSection;
+  folder: { id: string; name: string } | null;
+};
+
+export type KnowledgeSearchResponse = {
+  items: KnowledgeSearchItemDto[];
+  hasMore: boolean;
 };
 
 export type KnowledgeTreeScopeDto = {
@@ -70,6 +83,11 @@ export class CreateKnowledgeItemDto {
   @IsOptional()
   @IsString()
   path?: string;
+
+  @ApiProperty({ example: '8b362c20-6924-4e3a-bdea-50ab475098c8' })
+  @IsString()
+  @IsNotEmpty()
+  operationId!: string;
 }
 
 export class UpdateKnowledgeItemDto {
@@ -87,4 +105,66 @@ export class UpdateKnowledgeItemDto {
   @IsOptional()
   @IsObject()
   metadata?: Record<string, unknown>;
+
+  @ApiPropertyOptional({ example: 1 })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  expectedRevision?: number;
+
+  @ApiProperty({ example: '8b362c20-6924-4e3a-bdea-50ab475098c8' })
+  @IsString()
+  @IsNotEmpty()
+  operationId!: string;
+}
+
+export class KnowledgeOperationDto {
+  @ApiProperty({ example: '8b362c20-6924-4e3a-bdea-50ab475098c8' })
+  @IsString()
+  @IsNotEmpty()
+  operationId!: string;
+}
+
+export class KnowledgeRevisionCommandDto extends KnowledgeOperationDto {
+  @ApiPropertyOptional({ example: 2 })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  expectedRevision?: number;
+}
+
+export class BulkDeleteItemDto {
+  @IsString()
+  @IsNotEmpty()
+  id!: string;
+
+  @IsString()
+  @IsNotEmpty()
+  type!: string;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  expectedRevision?: number;
+}
+
+export class BulkDeleteKnowledgeDto extends KnowledgeOperationDto {
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => BulkDeleteItemDto)
+  items!: BulkDeleteItemDto[];
+}
+
+export class MoveKnowledgeItemDto extends KnowledgeRevisionCommandDto {
+  @IsString()
+  @IsNotEmpty()
+  targetScope!: string;
+
+  @IsString()
+  @IsNotEmpty()
+  targetScopeId!: string;
+
+  @IsOptional()
+  @IsString()
+  sourceTenantId?: string;
 }

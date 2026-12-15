@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-: "${DATABASE_URL:=postgresql://one_brain:one_brain@localhost:55432/one_brain}"
+export DATABASE_URL="${DATABASE_URL:-postgresql://one_brain:one_brain@localhost:55432/one_brain}"
 
 # Prisma migrations are not individually reversible, and the legacy infra/ down
 # files would DROP tables Prisma now owns. The only safe "down" is a full reset

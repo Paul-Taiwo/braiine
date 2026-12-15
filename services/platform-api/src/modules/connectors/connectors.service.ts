@@ -6,7 +6,8 @@ import {
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import jwt from 'jsonwebtoken';
-import { decrypt, encrypt, getAdapter, listAdapters } from '@one-brain/connectors';
+import { ConnectorAuthError, encrypt, getAdapter, listAdapters } from '@one-brain/connectors';
+import { loadConnectionCredentials } from '@one-brain/ingest-service';
 import { PLAN_LIMITS, enforcementEnabled, resolveEntitlement } from '@one-brain/billing';
 import { PrismaService } from '../../infra/prisma/prisma.service.js';
 import { SyncEnqueuerService } from './sync-enqueuer.service.js';
@@ -34,7 +35,8 @@ export class ConnectorsService {
     return { kinds: listAdapters() };
   }
 
-  buildAuthorizeUrl(args: ConnectorOAuthState): { url: string } {
+  async buildAuthorizeUrl(args: ConnectorOAuthState): Promise<{ url: string }> {
+    await this.assertCanMutate(args.tenantId, args.userId);
     const adapter = getAdapter(args.kind);
     const state = jwt.sign(
       { tenantId: args.tenantId, userId: args.userId, kind: args.kind },
@@ -67,10 +69,15 @@ export class ConnectorsService {
     }
   }
 
-  async createConnectionFromCallback(args: ConnectorOAuthState & { code: string }) {
+  async createConnectionFromCallback(
+    args: ConnectorOAuthState & { code: string; query?: Readonly<Record<string, string>> },
+  ) {
     await this.assertCanMutate(args.tenantId, args.userId);
     const adapter = getAdapter(args.kind);
-    const { credentials, externalWorkspaceId, externalWorkspaceName } = await adapter.exchangeCode(args.code);
+    const { credentials, externalWorkspaceId, externalWorkspaceName } = await adapter.exchangeCode(
+      args.code,
+      args.query,
+    );
     const id = `conn_${randomUUID().slice(0, 12)}`;
     await this.prisma.client.connection.create({
       data: {
@@ -103,11 +110,19 @@ export class ConnectorsService {
     }));
   }
 
-  async listRootCandidates(args: { tenantId: string; connectionId: string }) {
+  async listRootCandidates(args: { tenantId: string; userId: string; connectionId: string }) {
+    await this.assertCanMutate(args.tenantId, args.userId);
     const connection = await this.requireConnection(args.tenantId, args.connectionId);
     const adapter = getAdapter(connection.kind);
-    const creds = JSON.parse(decrypt(connection.credentialsEncrypted));
-    return { candidates: await adapter.listRoots(creds) };
+    const creds = await loadConnectionCredentials(connection.id);
+    try {
+      return { candidates: await adapter.listRoots(creds) };
+    } catch (err) {
+      if (err instanceof ConnectorAuthError) {
+        await this.prisma.client.connection.update({ where: { id: connection.id }, data: { status: 'auth_error' } });
+      }
+      throw err;
+    }
   }
 
   async addRoot(args: {

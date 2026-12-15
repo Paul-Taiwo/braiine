@@ -1,10 +1,15 @@
-import { IsOptional, IsString, IsUrl } from 'class-validator';
+import { IsOptional, IsString, IsUrl, MaxLength } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 
 export class ImportSkillDto {
   @ApiProperty({ description: 'GitHub URL pointing at a skill folder', example: 'https://github.com/anthropics/skills/tree/main/agent-development' })
   @IsUrl({ require_protocol: true, host_whitelist: ['github.com', 'www.github.com'] })
   sourceUrl!: string;
+
+  @ApiProperty({ description: 'Stable ID for this import attempt' })
+  @IsString()
+  @MaxLength(220)
+  operationId!: string;
 
   @ApiPropertyOptional({ description: 'Override skill name (defaults to source folder name)' })
   @IsOptional()

@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import jwt from 'jsonwebtoken';
+import { isAccessSessionActive } from '@one-brain/db';
 import { PrismaService } from '../../infra/prisma/prisma.service.js';
 import type { RegisterClientDto } from './dto/register.dto.js';
 
@@ -305,6 +306,15 @@ export class OAuthService {
     if (record.revokedAt) {
       throw new BadRequestException({ error: 'invalid_grant', error_description: 'Refresh token revoked' });
     }
+    if (record.sessionId) {
+      const revokedSession = await this.prisma.client.refreshToken.findFirst({
+        where: { userId: record.userId, sessionId: record.sessionId, revokedAt: { not: null } },
+        select: { id: true },
+      });
+      if (revokedSession) {
+        throw new BadRequestException({ error: 'invalid_grant', error_description: 'Session revoked' });
+      }
+    }
     if (record.oauthClientId !== params.client_id) {
       throw new BadRequestException({ error: 'invalid_grant', error_description: 'client_id mismatch' });
     }
@@ -331,6 +341,7 @@ export class OAuthService {
       tenantId: record.tenantId,
       clientId: record.oauthClientId ?? params.client_id,
       scopes: record.scopes,
+      sessionId: record.sessionId ?? undefined,
     });
   }
 
@@ -338,8 +349,10 @@ export class OAuthService {
     const tokenHash = sha256(params.token);
     const record = await this.prisma.client.refreshToken.findUnique({ where: { tokenHash } });
     if (record && !record.revokedAt) {
-      await this.prisma.client.refreshToken.update({
-        where: { id: record.id },
+      await this.prisma.client.refreshToken.updateMany({
+        where: record.sessionId
+          ? { userId: record.userId, sessionId: record.sessionId, revokedAt: null }
+          : { id: record.id },
         data: { revokedAt: new Date() },
       });
     }
@@ -351,7 +364,9 @@ export class OAuthService {
     tenantId: string;
     clientId: string;
     scopes: string[];
+    sessionId?: string;
   }): Promise<IssuedTokenPair> {
+    const sessionId = params.sessionId ?? randomUUID();
     const personalTenant = await this.prisma.client.userTenantMembership.findFirst({
       where: { userId: params.userId, tenant: { isPersonal: true } },
       select: { tenantId: true },
@@ -370,6 +385,7 @@ export class OAuthService {
         tenant_id: params.tenantId,
         personal_tenant_id: personalTenant?.tenantId,
         client_id: params.clientId,
+        session_id: sessionId,
         roles: [membership.role],
         scopes: params.scopes,
       },
@@ -383,6 +399,7 @@ export class OAuthService {
         id: randomUUID(),
         userId: params.userId,
         tenantId: params.tenantId,
+        sessionId,
         oauthClientId: params.clientId,
         scopes: params.scopes,
         tokenHash: sha256(rawRefresh),
@@ -392,7 +409,7 @@ export class OAuthService {
 
     this.prisma.client.oAuthClient
       .update({ where: { id: params.clientId }, data: { lastUsedAt: new Date() } })
-      .catch(() => {});
+      .catch((error: unknown) => this.logger.warn(`Could not update OAuth client activity: ${String(error)}`));
 
     return {
       access_token: accessToken,
@@ -419,11 +436,19 @@ export class OAuthService {
     };
   }
 
-  parseSessionFromCookie(cookieToken: string | undefined): { userId: string; tenantId: string } | null {
+  async parseSessionFromCookie(cookieToken: string | undefined): Promise<{ userId: string; tenantId: string } | null> {
     if (!cookieToken) return null;
     try {
       const payload = jwt.verify(cookieToken, getJwtSecret()) as Record<string, unknown>;
       if (typeof payload.sub === 'string' && typeof payload.tenant_id === 'string') {
+        if (typeof payload.session_id === 'string') {
+          if (!(await isAccessSessionActive(this.prisma.client, payload.sub, payload.session_id))) return null;
+        }
+        const membership = await this.prisma.client.userTenantMembership.findUnique({
+          where: { userId_tenantId: { userId: payload.sub, tenantId: payload.tenant_id } },
+          select: { id: true },
+        });
+        if (!membership) return null;
         return { userId: payload.sub, tenantId: payload.tenant_id };
       }
       return null;

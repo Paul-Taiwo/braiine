@@ -131,7 +131,7 @@ export class ExportService implements OnModuleDestroy {
       this.prisma.client.convention.findMany({
         where: { tenantId },
         select: { id: true, key: true, value: true, scopeType: true, scopeId: true, source: true },
-        orderBy: { updatedAt: 'desc' },
+        orderBy: [{ commitOrder: 'desc' }, { updatedAt: 'desc' }, { id: 'asc' }],
         take: 5000,
       }),
       this.prisma.client.artifact.findMany({

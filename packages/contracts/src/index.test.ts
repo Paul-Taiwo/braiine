@@ -64,6 +64,7 @@ describe("MCP contract schemas", () => {
     expect(values).toContain("brain_get_conventions");
     expect(values).toContain("brain_profile");
     expect(values).toContain("brain_fact_history");
+    expect(values).toContain("brain_decision_history");
     expect(values).toContain("brain_ingest_text");
   });
 
@@ -139,5 +140,16 @@ describe("retrieval output notices (pricing v2)", () => {
       notices: ["limit reached"]
     });
     expect(resume.notices).toEqual(["limit reached"]);
+  });
+
+  it("requires a revision on fact and decision search hits", async () => {
+    const { SearchOutputSchema } = await import("./index.js");
+    for (const type of ["fact", "decision"] as const) {
+      const hit = { id: "record-1", type, text: "Record", score: 1, citation: `${type}://record-1` };
+      expect(SearchOutputSchema.safeParse({ query: "record", hits: [hit] }).success).toBe(false);
+      expect(SearchOutputSchema.parse({ query: "record", hits: [{ ...hit, revision: 2 }] }).hits[0].revision).toBe(2);
+    }
+    expect(SearchOutputSchema.parse({ query: "event", hits: [{ id: "event-1", type: "event",
+      text: "Event", score: 1, citation: "event://event-1" }] }).hits[0].revision).toBeUndefined();
   });
 });

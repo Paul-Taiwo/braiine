@@ -1,14 +1,17 @@
 import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@one-brain/db";
-import { embedText, toVectorLiteral } from "@one-brain/embeddings";
+import { bootstrapConventions, continuityNow, recordCommand, recordObservation } from "@one-brain/continuity-writes";
 import type {
   FeedbackInput,
   MemoryEventQuery,
   MemoryEventRead,
   MemoryEventWrite
 } from "@one-brain/contracts";
-import { projectEvent as _projectEvent } from "./event-projection.js";
+import { MemoryEventWriteSchema } from "@one-brain/contracts";
+import { memoryEventScope } from "./event-scope.js";
+import { commitProjection, prepareProjection } from "./command-projection.js";
 
 export { prisma };
 
@@ -25,6 +28,7 @@ export type ScopedLocator = {
 export type EventLogWrite = {
   id: string;
   tenantId: string;
+  kind?: "command" | "audit";
   actorId?: string;
   agentId?: string | null;
   eventType: string;
@@ -34,6 +38,8 @@ export type EventLogWrite = {
   payloadJson: Record<string, unknown>;
   provenanceJson?: Record<string, unknown>;
   idempotencyKey: string;
+  evidenceLinks?: Array<{ linkType: string; targetRef: string; linkedEventId?: string;
+    metadataJson?: Record<string, unknown> }>;
 };
 
 export type EventLinkWrite = {
@@ -62,74 +68,21 @@ function toIso(d: Date | null | undefined): string | null {
   return d.toISOString();
 }
 
-// upsertVectorRecord stays as raw SQL — the embedding column is Unsupported in Prisma.
-export async function upsertVectorRecord(params: {
-  tenantId: string;
-  sourceTable: string;
-  sourceId: string;
-  chunkText: string;
-  metadata: Record<string, unknown>;
-}): Promise<void> {
-  const vectorId = createHash("sha256")
-    .update(`${params.tenantId}:${params.sourceTable}:${params.sourceId}`)
-    .digest("hex");
-  const embedding = toVectorLiteral(await embedText(params.chunkText));
-  const metadataJson = JSON.stringify(params.metadata);
-
-  await prisma.$executeRaw`
-    INSERT INTO vector_records (vector_id, tenant_id, source_table, source_id, chunk_text, embedding, metadata_json)
-    VALUES (${vectorId}, ${params.tenantId}, ${params.sourceTable}, ${params.sourceId}, ${params.chunkText}, ${embedding}::vector, ${metadataJson}::jsonb)
-    ON CONFLICT (vector_id) DO UPDATE SET
-      chunk_text    = EXCLUDED.chunk_text,
-      embedding     = EXCLUDED.embedding,
-      metadata_json = EXCLUDED.metadata_json
-  `;
-}
-
 export async function ensureTenant(tenantId: string): Promise<void> {
-  // INSERT ... ON CONFLICT DO NOTHING returns 1 for new rows, 0 for existing.
-  // This avoids the racey timestamp heuristic used previously.
-  // New tenants start their 14-day trial immediately (pricing v2).
-  const inserted = await prisma.$executeRaw`
-    INSERT INTO tenants (id, name, created_at, trial_ends_at)
-    VALUES (${tenantId}, ${tenantId}, now(), now() + interval '14 days')
-    ON CONFLICT (id) DO NOTHING
-  `;
-
-  if (inserted === 1) {
-    const starters = [
-      {
-        key: "resume.call_first",
-        value: "Call brain.resume_state at the start of each session to load open commitments and continuity context",
-        category: "workflow"
-      },
-      {
-        key: "handoff.always_store",
-        value: "Call brain.handoff_state before ending a session with incomplete work so the next agent has a structured briefing",
-        category: "workflow"
-      },
-      {
-        key: "facts.store_outcomes",
-        value: "Store durable outcomes (IDs, constraints, key decisions) as facts immediately after discovering them",
-        category: "storage"
-      }
-    ];
-
-    for (const c of starters) {
-      await prisma.convention.upsert({
-        where: { tenantId_scopeType_scopeId_key: { tenantId, scopeType: "org", scopeId: tenantId, key: c.key } },
-        create: { id: `conv_starter_${tenantId}_${c.key}`, tenantId, scopeType: "org", scopeId: tenantId, category: c.category, key: c.key, value: c.value, source: "system" },
-        update: {}
-      });
-    }
-  }
+  await bootstrapConventions(tenantId);
 }
 
-export async function insertMemoryEvent(event: MemoryEventWrite): Promise<{ inserted: boolean; id: string }> {
+export async function insertMemoryEvent(event: MemoryEventWrite, options?: {
+  afterProjection?: () => void | Promise<void>;
+}): Promise<{ inserted: boolean; id: string }> {
   await ensureTenant(event.tenantId);
+  const scope = memoryEventScope(event);
 
+  let inserted = true;
+  let canonical = event;
+  let projectedAt: Date | null = null;
   try {
-    const row = await prisma.memoryEvent.create({
+    await prisma.memoryEvent.create({
       data: {
         id: event.id,
         tenantId: event.tenantId,
@@ -137,25 +90,123 @@ export async function insertMemoryEvent(event: MemoryEventWrite): Promise<{ inse
         actorId: event.actorId ?? null,
         sourceType: event.sourceType ?? null,
         sourceRef: event.sourceRef ?? null,
+        scopeType: scope.scopeType,
+        scopeId: scope.scopeId,
+        projectId: scope.projectId ?? null,
+        workflowId: scope.workflowId ?? null,
+        entityId: scope.entityId ?? null,
         payloadJson: toJson(event.payloadJson),
-        idempotencyKey: event.idempotencyKey
+        idempotencyKey: event.idempotencyKey,
+        createdAt: continuityNow()
       },
-      select: { id: true }
     });
-    await _projectEvent(event);
-    return { id: row.id, inserted: true };
   } catch (e) {
     if (isPrismaUniqueError(e)) {
-      // The conflict may be on (tenantId, idempotencyKey) — the idempotent-retry
-      // case — or on the global `id` PK (a reused id). Only the former is idempotent;
-      // if no matching idempotency row exists, rethrow rather than mask an id clash.
       const existing = await prisma.memoryEvent.findFirst({
         where: { tenantId: event.tenantId, idempotencyKey: event.idempotencyKey },
-        select: { id: true }
+        select: { id: true, tenantId: true, eventType: true, actorId: true, sourceType: true, sourceRef: true, scopeType: true, scopeId: true, projectId: true, workflowId: true, entityId: true, payloadJson: true, idempotencyKey: true, projectedAt: true }
       });
-      if (existing) return { id: existing.id, inserted: false };
+      if (existing) {
+        const existingScope = memoryEventScope({
+          tenantId: existing.tenantId,
+          actorId: existing.actorId ?? undefined,
+          scope: existing.scopeType && existing.scopeId
+            ? { scopeType: existing.scopeType as "individual" | "org", scopeId: existing.scopeId, projectId: existing.projectId ?? undefined, workflowId: existing.workflowId ?? undefined, entityId: existing.entityId ?? undefined }
+            : undefined
+        });
+        if (existing.actorId !== (event.actorId ?? null)
+          || existing.eventType !== event.eventType
+          || existing.sourceType !== (event.sourceType ?? null)
+          || existing.sourceRef !== (event.sourceRef ?? null)
+          || !isDeepStrictEqual(existing.payloadJson, event.payloadJson)
+          || existingScope.scopeType !== scope.scopeType
+          || existingScope.scopeId !== scope.scopeId
+          || (existingScope.projectId ?? null) !== (scope.projectId ?? null)
+          || (existingScope.workflowId ?? null) !== (scope.workflowId ?? null)
+          || (existingScope.entityId ?? null) !== (scope.entityId ?? null)) {
+          throw new MemoryEventIdempotencyConflictError();
+        }
+        inserted = false;
+        projectedAt = existing.projectedAt;
+        canonical = MemoryEventWriteSchema.parse({
+          ...existing,
+          actorId: existing.actorId ?? undefined,
+          sourceType: existing.sourceType ?? undefined,
+          sourceRef: existing.sourceRef ?? undefined,
+          scope: existing.scopeType && existing.scopeId
+            ? { scopeType: existing.scopeType, scopeId: existing.scopeId, projectId: existing.projectId ?? undefined, workflowId: existing.workflowId ?? undefined, entityId: existing.entityId ?? undefined }
+            : undefined
+        });
+      } else {
+        throw e;
+      }
+    } else {
+      throw e;
     }
-    throw e;
+  }
+
+  if (projectedAt) return { id: canonical.id, inserted: false };
+
+  const factEvent = canonical.eventType === "fact" || canonical.eventType.startsWith("fact.");
+  const decisionEvent = canonical.eventType === "decision" || canonical.eventType.startsWith("decision.");
+  const taskEvent = canonical.eventType === "task" || canonical.eventType.startsWith("task.");
+  if (factEvent || decisionEvent || taskEvent) {
+    if (!inserted && !canonical.scope) throw new MemoryEventProjectionUncertainError();
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const prepared = await prepareProjection({ id: canonical.id, tenantId: canonical.tenantId,
+        actorId: canonical.actorId ?? null, eventType: canonical.eventType,
+        sourceRef: canonical.sourceRef ?? null, scope: memoryEventScope(canonical),
+        payload: canonical.payloadJson });
+      try {
+        await prisma.$transaction(async (tx) => {
+      const claimed = await tx.memoryEvent.updateMany({
+        where: { tenantId: canonical.tenantId, id: canonical.id, projectedAt: null },
+        data: { projectedAt: continuityNow() }
+      });
+      if (claimed.count === 0) return;
+      if (!inserted && canonical.payloadJson.expectedRevision === undefined) {
+        const id = typeof canonical.payloadJson.id === "string"
+          ? canonical.payloadJson.id
+          : `${factEvent ? "fact" : decisionEvent ? "decision" : "task"}_${canonical.id}`;
+        const { scopeType, scopeId } = memoryEventScope(canonical);
+        const inEventScope = { tenantId: canonical.tenantId, scopeType, scopeId };
+        const target = factEvent
+          ? await tx.factRevision.findFirst({ where: { ...inEventScope, factId: id }, select: { factId: true } })
+          : decisionEvent
+            ? await tx.decisionRevision.findFirst({ where: { ...inEventScope, decisionId: id }, select: { decisionId: true } })
+            : await tx.taskRevision.findFirst({ where: { ...inEventScope, taskId: id }, select: { taskId: true } });
+        if (target) throw new MemoryEventProjectionUncertainError();
+      }
+      if (prepared) await commitProjection(prepared, tx);
+      await options?.afterProjection?.();
+        }, { timeout: 30_000 });
+        break;
+      } catch (error) {
+        if ((error as { code?: unknown }).code !== "STALE_PREPARE" || attempt === 2) throw error;
+      }
+    }
+    return { id: canonical.id, inserted };
+  }
+
+  await prisma.memoryEvent.updateMany({
+    where: { tenantId: canonical.tenantId, id: canonical.id, projectedAt: null },
+    data: { projectedAt: continuityNow() }
+  });
+  return { id: canonical.id, inserted };
+}
+
+class MemoryEventProjectionUncertainError extends Error {
+  readonly code = "PROJECTION_UNCERTAIN";
+
+  constructor() {
+    super("PROJECTION_UNCERTAIN: Legacy event projection or scope is ambiguous; reconcile before retrying");
+  }
+}
+
+class MemoryEventIdempotencyConflictError extends Error {
+  readonly code = "IDEMPOTENCY_CONFLICT";
+  constructor() {
+    super("IDEMPOTENCY_CONFLICT: A memory event key already belongs to a different command");
   }
 }
 
@@ -165,41 +216,54 @@ export async function appendEventLog(event: EventLogWrite): Promise<{ inserted: 
   const normalizedProvenance: Record<string, unknown> = {
     source: event.sourceRef ?? event.sourceType ?? "unknown",
     storedBy: event.actorId ?? "system",
-    capturedAt: new Date().toISOString(),
+    capturedAt: continuityNow().toISOString(),
     ...(event.provenanceJson ?? {})
   };
 
   try {
-    const row = await prisma.eventLog.create({
-      data: {
-        id: event.id,
-        tenantId: event.tenantId,
-        scopeType: event.scope.scopeType,
-        scopeId: event.scope.scopeId,
-        projectId: event.scope.projectId ?? null,
-        workflowId: event.scope.workflowId ?? null,
-        entityId: event.scope.entityId ?? null,
-        eventType: event.eventType,
-        actorId: event.actorId ?? null,
-        agentId: event.agentId ?? null,
-        sourceType: event.sourceType ?? null,
-        sourceRef: event.sourceRef ?? null,
-        payloadJson: toJson(event.payloadJson),
-        provenanceJson: toJson(normalizedProvenance),
-        idempotencyKey: event.idempotencyKey
-      },
-      select: { id: true }
-    });
-    return { id: row.id, inserted: true };
+    const id = await prisma.$transaction((tx) => (event.kind === "audit" ? recordObservation : recordCommand)(tx, {
+      id: event.id, tenantId: event.tenantId, scope: event.scope,
+      eventType: event.eventType, actorId: event.actorId ?? null,
+      sourceRef: event.sourceRef ?? event.sourceType ?? "unknown",
+      payload: event.payloadJson, idempotencyKey: event.idempotencyKey,
+      provenance: normalizedProvenance, agentId: event.agentId ?? null,
+      sourceType: event.sourceType ?? null,
+      workflowId: event.scope.workflowId ?? null, entityId: event.scope.entityId ?? null,
+      evidenceLinks: event.evidenceLinks
+    }));
+    return { id, inserted: true };
   } catch (e) {
     if (isPrismaUniqueError(e)) {
       const existing = await prisma.eventLog.findFirst({
         where: { tenantId: event.tenantId, idempotencyKey: event.idempotencyKey },
-        select: { id: true }
+        select: { id: true, kind: true, scopeType: true, scopeId: true, projectId: true,
+          workflowId: true, entityId: true, actorId: true, eventType: true, sourceType: true,
+          sourceRef: true, payloadJson: true }
       });
-      if (existing) return { id: existing.id, inserted: false };
+      if (existing) {
+        if (existing.kind !== (event.kind ?? "command") || existing.scopeType !== event.scope.scopeType
+          || existing.scopeId !== event.scope.scopeId
+          || existing.projectId !== (event.scope.projectId ?? null)
+          || existing.workflowId !== (event.scope.workflowId ?? null)
+          || existing.entityId !== (event.scope.entityId ?? null)
+          || existing.actorId !== (event.actorId ?? null)
+          || existing.eventType !== event.eventType
+          || existing.sourceType !== (event.sourceType ?? null)
+          || existing.sourceRef !== (event.sourceRef ?? event.sourceType ?? "unknown")
+          || !isDeepStrictEqual(existing.payloadJson, event.payloadJson)) {
+          throw new ContinuityCommandConflictError();
+        }
+        return { id: existing.id, inserted: false };
+      }
     }
     throw e;
+  }
+}
+
+class ContinuityCommandConflictError extends Error {
+  readonly code = "IDEMPOTENCY_CONFLICT";
+  constructor() {
+    super("IDEMPOTENCY_CONFLICT: An event key already belongs to a different command");
   }
 }
 
@@ -237,12 +301,14 @@ export async function listConventions(input: {
   tenantId: string;
   scope: ScopedLocator;
   category?: string;
+  excludeIds?: string[];
+  denyAll?: boolean;
 }): Promise<Array<{ key: string; value: string; source: string }>> {
-  // Always cascade: org-level (tenant-wide) + current scope + project-level if scoped.
-  // This ensures starter conventions seeded at org level are always visible regardless of caller scope.
+  if (input.denyAll) return [];
   const rows = await prisma.convention.findMany({
     where: {
       tenantId: input.tenantId,
+      archivedAt: null,
       OR: [
         { scopeType: "org", scopeId: input.tenantId },
         { scopeType: input.scope.scopeType, scopeId: input.scope.scopeId },
@@ -250,15 +316,21 @@ export async function listConventions(input: {
           ? [{ scopeType: "project", scopeId: input.scope.projectId }]
           : [])
       ],
-      ...(input.category ? { category: input.category } : {})
+      ...(input.category ? { category: input.category } : {}),
+      ...(input.excludeIds?.length ? { id: { notIn: input.excludeIds } } : {})
     },
-    orderBy: [{ updatedAt: "desc" }, { key: "asc" }],
-    select: { key: true, value: true, source: true, scopeType: true }
+    orderBy: [{ commitOrder: "desc" }, { updatedAt: "desc" }, { source: "asc" }],
+    select: { key: true, value: true, source: true, scopeType: true, commitOrder: true, updatedAt: true }
   });
 
-  // Dedup: narrower scope wins when multiple scopes define the same key.
-  const priority = (s: string) => (s === input.scope.scopeType ? 0 : s === "project" ? 1 : 2);
-  const sorted = [...rows].sort((a, b) => priority(a.scopeType) - priority(b.scopeType));
+  const priority = (scopeType: string) => scopeType === "individual" ? 0 : scopeType === "project" ? 1 : 2;
+  const connector = (source: string) => source.startsWith("source://") && source.includes("#connection=");
+  const sorted = [...rows].sort((a, b) =>
+    priority(a.scopeType) - priority(b.scopeType)
+    || Number(connector(a.source)) - Number(connector(b.source))
+    || (a.commitOrder === b.commitOrder ? 0 : a.commitOrder > b.commitOrder ? -1 : 1)
+    || b.updatedAt.getTime() - a.updatedAt.getTime()
+    || a.source.localeCompare(b.source));
   const seen = new Set<string>();
   const result: Array<{ key: string; value: string; source: string }> = [];
   for (const r of sorted) {
@@ -270,10 +342,16 @@ export async function listConventions(input: {
   return result;
 }
 
-export async function queryMemoryEvents(query: MemoryEventQuery): Promise<MemoryEventRead[]> {
+export async function queryMemoryEvents(query: MemoryEventQuery, actorId: string): Promise<MemoryEventRead[]> {
   const rows = await prisma.memoryEvent.findMany({
     where: {
       tenantId: query.tenantId,
+      OR: [
+        { scopeType: "org" },
+        { scopeType: "individual", scopeId: actorId },
+        { scopeType: null, actorId },
+        { scopeType: null, actorId: null }
+      ],
       ...(query.eventType ? { eventType: query.eventType } : {}),
       ...(query.before ? { createdAt: { lt: new Date(query.before) } } : {})
     },
@@ -286,9 +364,15 @@ export async function queryMemoryEvents(query: MemoryEventQuery): Promise<Memory
       actorId: true,
       sourceType: true,
       sourceRef: true,
+      scopeType: true,
+      scopeId: true,
+      projectId: true,
+      workflowId: true,
+      entityId: true,
       payloadJson: true,
       idempotencyKey: true,
-      createdAt: true
+      createdAt: true,
+      projectedAt: true
     }
   });
 
@@ -299,9 +383,17 @@ export async function queryMemoryEvents(query: MemoryEventQuery): Promise<Memory
     actorId: r.actorId,
     sourceType: r.sourceType,
     sourceRef: r.sourceRef,
+    scope: memoryEventScope({
+      tenantId: r.tenantId,
+      actorId: r.actorId ?? undefined,
+      scope: r.scopeType && r.scopeId
+        ? { scopeType: r.scopeType as "individual" | "org", scopeId: r.scopeId, projectId: r.projectId ?? undefined, workflowId: r.workflowId ?? undefined, entityId: r.entityId ?? undefined }
+        : undefined
+    }),
     payloadJson: r.payloadJson as Record<string, unknown>,
     idempotencyKey: r.idempotencyKey,
-    createdAt: r.createdAt.toISOString()
+    createdAt: r.createdAt.toISOString(),
+    projectedAt: r.projectedAt?.toISOString() ?? null
   }));
 }
 
@@ -350,5 +442,4 @@ export async function recordFeedback(feedback: FeedbackInput): Promise<void> {
 }
 
 export { toFloat, toIso };
-export { upsertFact, upsertDecision, upsertTask } from "./writes.js";
-export { findSimilarFact, projectEvent } from "./event-projection.js";
+export { findSimilarFact } from "./event-projection.js";

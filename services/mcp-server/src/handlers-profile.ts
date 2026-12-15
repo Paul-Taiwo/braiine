@@ -1,21 +1,25 @@
+import { continuityNow } from "@one-brain/continuity-writes";
 import type { Claims } from "@one-brain/contracts";
 import {
   ProfileInputSchema,
   ProfileOutputSchema,
   FactHistoryInputSchema,
-  FactHistoryOutputSchema
+  FactHistoryOutputSchema,
+  DecisionHistoryInputSchema,
+  DecisionHistoryOutputSchema
 } from "@one-brain/contracts";
 import { hybridRetrieve } from "@one-brain/memory-core";
 import { listArtifacts, listConventions, prisma } from "@one-brain/ingest-service";
 import type { ToolRegistry } from "./types.js";
 import { coerceScope } from "./helpers.js";
+import { deniedResources, loadAclRules, loadHiddenResources } from "./safety.js";
 
 export function buildProfileHandlers(claims: Claims): Partial<ToolRegistry> {
   return {
     "brain_profile": async (input) => {
       const safeInput = ProfileInputSchema.parse(coerceScope(input, claims.sub));
       const { tenantId, actorId, scope, query } = safeInput;
-      const twoWeeksAgo = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000);
+      const twoWeeksAgo = new Date(continuityNow().getTime() - 14 * 24 * 60 * 60 * 1000);
       const searchEnabled = typeof query === "string" && query.trim().length > 0 && typeof scope.projectId === "string";
 
       const [identityFacts, openTasks, recentDecisions, conventions, searchHits, availableSkills] = await Promise.all([
@@ -23,8 +27,11 @@ export function buildProfileHandlers(claims: Claims): Partial<ToolRegistry> {
           where: {
             tenantId,
             storedBy: actorId,
-            OR: [{ validUntil: null }, { validUntil: { gt: new Date() } }],
-            AND: [{ OR: [{ confidence: null }, { confidence: { gte: 0.7 } }] }]
+            AND: [
+              { OR: [{ validFrom: null }, { validFrom: { lte: continuityNow() } }] },
+              { OR: [{ validUntil: null }, { validUntil: { gt: continuityNow() } }] },
+              { OR: [{ confidence: null }, { confidence: { gte: 0.7 } }] }
+            ]
           },
           orderBy: [{ confidence: { sort: "desc", nulls: "last" } }, { updatedAt: "desc" }],
           take: 10,
@@ -61,7 +68,8 @@ export function buildProfileHandlers(claims: Claims): Partial<ToolRegistry> {
               limit: 5
             })
           : Promise.resolve([]),
-        listArtifacts(tenantId, actorId, scope, { type: "skill", limit: 20 })
+        listArtifacts(tenantId, actorId, scope, { type: "skill", limit: 20,
+          hidden: await loadHiddenResources(tenantId, claims) })
       ]);
 
       const identityLines = identityFacts
@@ -109,34 +117,84 @@ export function buildProfileHandlers(claims: Claims): Partial<ToolRegistry> {
         }))
       });
     },
+    "brain_decision_history": async (input) => {
+      const safeInput = DecisionHistoryInputSchema.parse(coerceScope(input, claims.sub));
+      const { tenantId, actorId, scope, decisionId, limit, beforeRevision } = safeInput;
+      const rows = await prisma.decisionRevision.findMany({
+        where: {
+          tenantId,
+          decisionId,
+          scopeType: scope.scopeType,
+          scopeId: scope.scopeId,
+          ...(scope.projectId ? { projectId: scope.projectId } : {}),
+          ...(beforeRevision ? { revision: { lt: beforeRevision } } : {})
+        },
+        orderBy: { revision: "desc" },
+        take: limit + 1
+      });
+      const page = rows.slice(0, limit);
+      return DecisionHistoryOutputSchema.parse({
+        tenantId,
+        actorId,
+        scope,
+        decisionId,
+        history: page.map((row) => ({
+          revision: row.revision,
+          title: row.title,
+          rationale: row.rationale,
+          ownerId: row.ownerId,
+          status: row.status,
+          archivedFromStatus: row.archivedFromStatus,
+          sourceRef: row.sourceRef,
+          projectId: row.projectId,
+          storedBy: row.storedBy,
+          sessionRef: row.sessionRef,
+          capturedAt: row.capturedAt.toISOString(),
+          captureKind: row.captureKind
+        })),
+        nextBeforeRevision: rows.length > limit ? page.at(-1)?.revision ?? null : null
+      });
+    },
     "brain_fact_history": async (input) => {
       const safeInput = FactHistoryInputSchema.parse(coerceScope(input, claims.sub));
       const { tenantId, actorId, scope, factKey } = safeInput;
-      const current = await prisma.fact.findFirst({
+      const factDeny = deniedResources(await loadAclRules(tenantId, claims), "fact");
+      if (factDeny.all) {
+        return FactHistoryOutputSchema.parse({ tenantId, actorId, scope, factKey, history: [] });
+      }
+      const visibleScope = {
+        tenantId,
+        scopeType: scope.scopeType,
+        scopeId: scope.scopeId,
+        ...(scope.projectId ? { projectId: scope.projectId } : {})
+      };
+      const select = {
+        id: true, revision: true, key: true, valueJson: true, confidence: true,
+        storedBy: true, sessionRef: true, sourceRef: true,
+        supersedesFactId: true, linkedFactId: true, linkKind: true,
+        category: true, memoryTier: true, validFrom: true,
+        validUntil: true, createdAt: true, updatedAt: true
+      } as const;
+      const where = {
+        ...visibleScope,
+        key: factKey,
+        ...(factDeny.ids.length ? { id: { notIn: factDeny.ids } } : {})
+      };
+      const active = await prisma.fact.findFirst({
         where: {
-          tenantId, key: factKey,
-          // Scope isolation: individual facts only visible to their owner
-          OR: [{ scopeType: { not: "individual" } }, { scopeId: actorId }]
+          ...where,
+          AND: [
+            { OR: [{ validFrom: null }, { validFrom: { lte: continuityNow() } }] },
+            { OR: [{ validUntil: null }, { validUntil: { gt: continuityNow() } }] }
+          ]
         },
-        orderBy: { updatedAt: "desc" },
-        select: {
-          id: true,
-          key: true,
-          valueJson: true,
-          confidence: true,
-          storedBy: true,
-          sessionRef: true,
-          sourceRef: true,
-          supersedesFactId: true,
-          linkedFactId: true,
-          linkKind: true,
-          category: true,
-          memoryTier: true,
-          validFrom: true,
-          validUntil: true,
-          createdAt: true,
-          updatedAt: true
-        }
+        orderBy: { createdOrder: "desc" },
+        select
+      });
+      const current = active ?? await prisma.fact.findFirst({
+        where,
+        orderBy: { createdOrder: "desc" },
+        select
       });
 
       if (current === null) {
@@ -149,101 +207,55 @@ export function buildProfileHandlers(claims: Claims): Partial<ToolRegistry> {
         });
       }
 
-      const history: Array<{
-        id: string;
-        key: string;
-        valueJson: Record<string, unknown>;
-        confidence: number | null;
-        storedBy: string | null;
-        sessionRef: string | null;
-        sourceRef: string | null;
-        supersedesFactId: string | null;
-        linkedFactId: string | null;
-        linkKind: "supersedes" | "extends" | "derives" | null;
-        category: string | null;
-        memoryTier: "session" | "user" | "org" | null;
-        validFrom: string | null;
-        validUntil: string | null;
-        createdAt: string;
-        updatedAt: string;
-      }> = [
-        {
-          id: current.id,
-          key: current.key,
-          valueJson: current.valueJson as Record<string, unknown>,
-          confidence: current.confidence?.toNumber() ?? null,
-          storedBy: current.storedBy,
-          sessionRef: current.sessionRef,
-          sourceRef: current.sourceRef,
-          supersedesFactId: current.supersedesFactId,
-          linkedFactId: current.linkedFactId,
-          linkKind: current.linkKind as "supersedes" | "extends" | "derives" | null,
-          category: current.category,
-          memoryTier: current.memoryTier as "session" | "user" | "org" | null,
-          validFrom: current.validFrom?.toISOString() ?? null,
-          validUntil: current.validUntil?.toISOString() ?? null,
-          createdAt: current.createdAt.toISOString(),
-          updatedAt: current.updatedAt.toISOString()
+      const linkVisibility = new Map<string, boolean>();
+      const visibleLinkId = async (id: string | null): Promise<string | null> => {
+        if (!id || factDeny.ids.includes(id)) return null;
+        let visible = linkVisibility.get(id);
+        if (visible === undefined) {
+          visible = Boolean(await prisma.fact.findFirst({
+            where: { ...visibleScope, id }, select: { id: true }
+          }));
+          linkVisibility.set(id, visible);
         }
-      ];
+        return visible ? id : null;
+      };
+      type FactRow = NonNullable<typeof current>;
+      const toHistoryItem = async (row: FactRow) => ({
+        id: row.id,
+        revision: row.revision,
+        key: row.key,
+        valueJson: row.valueJson as Record<string, unknown>,
+        confidence: row.confidence?.toNumber() ?? null,
+        storedBy: row.storedBy,
+        sessionRef: row.sessionRef,
+        sourceRef: row.sourceRef,
+        supersedesFactId: await visibleLinkId(row.supersedesFactId),
+        linkedFactId: await visibleLinkId(row.linkedFactId),
+        linkKind: row.linkKind as "supersedes" | "extends" | "derives" | null,
+        category: row.category,
+        memoryTier: row.memoryTier as "session" | "user" | "org" | null,
+        validFrom: row.validFrom?.toISOString() ?? null,
+        validUntil: row.validUntil?.toISOString() ?? null,
+        createdAt: row.createdAt.toISOString(),
+        updatedAt: row.updatedAt.toISOString()
+      });
+      const history = [await toHistoryItem(current)];
 
-      // Recursive CTE to fetch the entire supersedes chain in a single query
-      const maxDepth = 50;
-      const ancestors = await prisma.$queryRaw<Array<{
-        id: string;
-        key: string;
-        value_json: Record<string, unknown>;
-        confidence: number | null;
-        stored_by: string | null;
-        session_ref: string | null;
-        source_ref: string | null;
-        supersedes_fact_id: string | null;
-        linked_fact_id: string | null;
-        link_kind: string | null;
-        category: string | null;
-        memory_tier: string | null;
-        valid_from: Date | null;
-        valid_until: Date | null;
-        created_at: Date;
-        updated_at: Date;
-      }>>`
-        WITH RECURSIVE chain AS (
-          SELECT id, key, value_json, confidence, stored_by, session_ref, source_ref,
-                 supersedes_fact_id, linked_fact_id, link_kind, category, memory_tier,
-                 valid_from, valid_until, created_at, updated_at, 1 AS depth
-          FROM facts
-          WHERE id = ${current.supersedesFactId}
-          UNION ALL
-          SELECT f.id, f.key, f.value_json, f.confidence, f.stored_by, f.session_ref, f.source_ref,
-                 f.supersedes_fact_id, f.linked_fact_id, f.link_kind, f.category, f.memory_tier,
-                 f.valid_from, f.valid_until, f.created_at, f.updated_at, c.depth + 1
-          FROM facts f
-          JOIN chain c ON f.id = c.supersedes_fact_id
-          WHERE c.depth < ${maxDepth}
-        )
-        SELECT * FROM chain
-      `;
-
-      for (const ancestor of ancestors) {
-        if (history.some((h) => h.id === ancestor.id)) break; // cycle guard
-        history.push({
-          id: ancestor.id,
-          key: ancestor.key,
-          valueJson: ancestor.value_json as Record<string, unknown>,
-          confidence: ancestor.confidence !== null ? Number(ancestor.confidence) : null,
-          storedBy: ancestor.stored_by,
-          sessionRef: ancestor.session_ref,
-          sourceRef: ancestor.source_ref,
-          supersedesFactId: ancestor.supersedes_fact_id,
-          linkedFactId: ancestor.linked_fact_id,
-          linkKind: ancestor.link_kind as "supersedes" | "extends" | "derives" | null,
-          category: ancestor.category,
-          memoryTier: ancestor.memory_tier as "session" | "user" | "org" | null,
-          validFrom: ancestor.valid_from?.toISOString() ?? null,
-          validUntil: ancestor.valid_until?.toISOString() ?? null,
-          createdAt: ancestor.created_at.toISOString(),
-          updatedAt: ancestor.updated_at.toISOString()
+      // Resolve each link within the same tenant and visible scope. A bare fact
+      // id is not globally unique and must never drive an unscoped traversal.
+      const seen = new Set([current.id]);
+      let nextId = current.supersedesFactId;
+      for (let depth = 0; nextId && depth < 50; depth += 1) {
+        if (seen.has(nextId)) break;
+        if (factDeny.ids.includes(nextId)) break;
+        const ancestor = await prisma.fact.findFirst({
+          where: { ...visibleScope, id: nextId },
+          select
         });
+        if (!ancestor) break;
+        seen.add(ancestor.id);
+        history.push(await toHistoryItem(ancestor));
+        nextId = ancestor.supersedesFactId;
       }
 
       return FactHistoryOutputSchema.parse({

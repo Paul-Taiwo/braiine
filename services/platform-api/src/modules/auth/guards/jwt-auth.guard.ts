@@ -6,7 +6,7 @@ import type { RequestWithAuthContext } from '../types/auth-request-context.js';
 export class JwtAuthGuard implements CanActivate {
   constructor(private readonly authService: AuthService) {}
 
-  canActivate(context: ExecutionContext): boolean {
+  async canActivate(context: ExecutionContext): Promise<boolean> {
     const request = context.switchToHttp().getRequest<RequestWithAuthContext>();
 
     // Try cookie first, then Authorization header
@@ -26,6 +26,9 @@ export class JwtAuthGuard implements CanActivate {
     const sessionUser = this.authService.parseSessionUser(token);
     if (!sessionUser) {
       throw new UnauthorizedException('AUTH_REQUIRED');
+    }
+    if (!(await this.authService.isAccessSessionActive(sessionUser))) {
+      throw new UnauthorizedException('SESSION_REVOKED');
     }
 
     request.sessionUser = sessionUser;

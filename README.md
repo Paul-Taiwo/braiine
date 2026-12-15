@@ -189,7 +189,7 @@ For Cursor, add to your MCP settings:
   "mcpServers": {
     "one_brain": {
       "command": "pnpm",
-      "args": ["-C", "/path/to/one_brain", "mcp:stdio"],
+      "args": ["--silent", "-C", "/path/to/one_brain", "mcp:stdio"],
       "env": {
         "DATABASE_URL": "postgresql://one_brain:one_brain@localhost:55432/one_brain",
         "MCP_DEFAULT_SUB": "your-user-id",
@@ -208,7 +208,7 @@ For Claude Code, add to `~/.config/claude/claude_desktop_config.json`:
   "mcpServers": {
     "one_brain": {
       "command": "pnpm",
-      "args": ["-C", "/path/to/one_brain", "mcp:stdio"],
+      "args": ["--silent", "-C", "/path/to/one_brain", "mcp:stdio"],
       "env": {
         "DATABASE_URL": "postgresql://one_brain:one_brain@localhost:55432/one_brain",
         "MCP_DEFAULT_SUB": "your-user-id",
@@ -341,13 +341,17 @@ pnpm migration:check
 
 ### Evaluation Harness
 
-One Brain includes a release-gated evaluation harness that ensures retrieval quality meets thresholds before deployment.
+One Brain includes a release-gated evaluation harness. A release passes only when every gate below passes.
 
 **Current gates:**
-- p95 retrieval latency ≤ 150ms
-- 0 scope leaks (tenant isolation)
-- 100% citation accuracy
-- 0 retrieval errors
+- **Safety:** 0 scope leaks (tenant isolation) and 0 PII violations
+- **Governance:** citation coverage ≥ 99%
+- **Quality:** citation coverage ≥ 95%
+- **Recall:** 100% recall on the gold cases
+- **Performance:** p95 context packet read latency ≤ 800ms, and p95 write latency < 100ms for facts, decisions and tasks
+- **Adversarial:** 0 adversarial policy failures
+- **Pilots:** every pilot flow passes, with at least 3 flows
+- **Continuity:** across at least 3 scenarios, client switching, resume, task, decision, current fact and next step recovery are all 100%, evidence coverage is 100%, and there are 0 stale fact leaks, 0 private fact leaks and 0 missing context incidents
 
 Run evaluations:
 

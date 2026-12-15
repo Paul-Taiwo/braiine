@@ -5,6 +5,7 @@ export const ClaimsSchema = z.object({
   tenant_id: z.string(),
   personal_tenant_id: z.string().optional(),
   client_id: z.string().optional(),
+  session_id: z.string().optional(),
   roles: z.array(z.string()),
   scopes: z.array(z.string()),
   exp: z.number(),

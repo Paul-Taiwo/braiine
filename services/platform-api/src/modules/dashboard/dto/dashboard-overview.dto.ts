@@ -15,7 +15,7 @@ export type ActivityPageDto = {
 
 export type DashboardOverviewDto = {
   continuityHealth: {
-    resumeCallRate: number;
+    resumeCalls: number;
     openCommitments: number;
     staleFacts: number;
   };

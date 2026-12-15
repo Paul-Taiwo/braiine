@@ -1,14 +1,17 @@
 import { Queue, Worker, type Job } from "bullmq";
+import { createHash } from "node:crypto";
 import type { Redis } from "ioredis";
+import { commitArtifactIndex } from "@one-brain/continuity-writes";
 import { prisma } from "@one-brain/db";
 import { getObject } from "@one-brain/storage";
-import { indexArtifactChunks } from "./artifact.js";
+import { prepareArtifactChunks } from "./artifact.js";
 
 export const ARTIFACT_INDEX_QUEUE_NAME = "artifact-index";
 
 export interface ArtifactIndexJobData {
   tenantId: string;
   artifactId: string;
+  storageKey?: string;
 }
 
 export function createArtifactIndexQueue(connection: Redis): Queue<ArtifactIndexJobData> {
@@ -20,7 +23,9 @@ export async function enqueueArtifactIndex(
   data: ArtifactIndexJobData
 ): Promise<void> {
   await queue.add("index-artifact", data, {
-    jobId: `art-${data.artifactId}`,
+    jobId: data.storageKey
+      ? `art-${data.artifactId}-${createHash("sha256").update(data.storageKey).digest("hex").slice(0, 20)}`
+      : `art-${data.artifactId}`,
     attempts: 5,
     backoff: { type: "exponential", delay: 5_000 },
     removeOnComplete: 200,
@@ -32,18 +37,18 @@ export async function processArtifactIndexJob(job: Job<ArtifactIndexJobData> | {
   const { tenantId, artifactId } = job.data;
   const artifact = await prisma.artifact.findUnique({
     where: { tenantId_id: { tenantId, id: artifactId } },
-    select: { storageKey: true, mimeType: true }
+    select: { storageKey: true, mimeType: true, visibility: true }
   });
   if (!artifact) return;
+  if (artifact.visibility === "archived") return;
   if (!artifact.mimeType.startsWith("text/")) return;
+  if (job.data.storageKey && job.data.storageKey !== artifact.storageKey) return;
 
   const { body } = await getObject(artifact.storageKey);
-  const chunkCount = await indexArtifactChunks({ artifactId, tenantId, content: body });
-  await prisma.artifact.update({
-    where: { tenantId_id: { tenantId, id: artifactId } },
-    data: { vectorized: true, chunkCount }
-  });
-  console.log(`[artifact-index] indexed ${artifactId}: ${chunkCount} chunks`);
+  const chunks = await prepareArtifactChunks({ artifactId, tenantId, content: body });
+  const applied = await commitArtifactIndex({ tenantId, artifactId,
+    storageKey: artifact.storageKey, chunks });
+  if (applied) console.log(`[artifact-index] indexed ${artifactId}: ${chunks.length} chunks`);
 }
 
 export function startArtifactIndexWorker(connection: Redis): Worker<ArtifactIndexJobData> {

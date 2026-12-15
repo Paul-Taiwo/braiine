@@ -1,14 +1,15 @@
 import { Queue, Worker, type Job } from "bullmq";
 import type { Redis } from "ioredis";
-import { Prisma } from "@prisma/client";
+import { createHash, randomUUID } from "node:crypto";
 import { prisma } from "@one-brain/db";
+import { commitExtractedClaims, commitUploadedArtifactDocument, formatContinuityError,
+  prepareArtifactCreate, prepareArtifactUpdate, prepareExtractedClaims,
+  queueArtifactStorageCleanup, releaseArtifactStorageCleanup,
+  type ExtractedClaimInput } from "@one-brain/continuity-writes";
 import { getObjectBuffer, putObject } from "@one-brain/storage";
 import { extractText, isSupportedMimeType } from "./text-extractor.js";
-import { createArtifact, indexArtifactChunks, parseSkillFrontmatter } from "./artifact.js";
-import { extractFromText } from "./ingest.js";
-import { upsertFact } from "./writes.js";
-import { upsertDecision, upsertTask } from "./db.js";
-import { createHash } from "node:crypto";
+import { parseSkillFrontmatter } from "./artifact.js";
+import { extractFromText, type ExtractedItemSets } from "./ingest.js";
 
 export const UPLOAD_QUEUE_NAME = "document-upload";
 
@@ -33,13 +34,59 @@ export function createUploadQueue(connection: Redis): Queue<UploadJobData> {
   return new Queue<UploadJobData>(UPLOAD_QUEUE_NAME, { connection });
 }
 
-async function processUploadJob(job: Job<UploadJobData>): Promise<void> {
-  const { uploadId, tenantId, userId, storageKey, mimeType, originalName } = job.data;
+function uploadClaimInputs(input: {
+  tenantId: string; userId: string; artifactId: string;
+  scope: { scopeType: "individual" | "org"; scopeId: string };
+  extracted: ExtractedItemSets;
+}): ExtractedClaimInput[] {
+  const { tenantId, userId, artifactId, scope, extracted } = input;
+  const sourceRef = `artifact://${artifactId}`;
+  const claims: ExtractedClaimInput[] = [];
+  for (const fact of extracted.facts) {
+    const id = `doc_fact_${createHash("sha256").update(`${tenantId}:${artifactId}:${fact.key}`).digest("hex").slice(0, 16)}`;
+    claims.push({ kind: "fact", value: { id, tenantId, key: fact.key,
+      valueJson: { value: fact.value }, confidence: fact.confidence, category: fact.category,
+      sourceRef, storedBy: userId, scope } });
+  }
+  for (const dec of extracted.decisions) {
+    const id = `doc_dec_${createHash("sha256").update(`${tenantId}:${artifactId}:${dec.title}`).digest("hex").slice(0, 16)}`;
+    claims.push({ kind: "decision", value: { id, tenantId, title: dec.title,
+      rationale: dec.rationale, status: "open", sourceRef, storedBy: userId, scope } });
+  }
+  for (const task of extracted.tasks) {
+    const id = `doc_task_${createHash("sha256").update(`${tenantId}:${artifactId}:${task.title}`).digest("hex").slice(0, 16)}`;
+    claims.push({ kind: "task", value: { id, tenantId, title: task.title,
+      status: "open", sourceRef, storedBy: userId, scope } });
+  }
+  for (const convention of extracted.conventions) {
+    const id = `doc_conv_${createHash("sha256").update(`${tenantId}:${artifactId}:${convention.key}`).digest("hex").slice(0, 16)}`;
+    claims.push({ kind: "convention", value: { id, tenantId, scope,
+      key: convention.key, value: convention.value, source: sourceRef, category: "ingested" } });
+  }
+  return claims;
+}
 
-  await prisma.documentUpload.update({
-    where: { id: uploadId },
-    data: { status: "processing" },
-  });
+export async function writeUploadExtractedClaims(input: {
+  tenantId: string; userId: string; artifactId: string;
+  scope: { scopeType: "individual" | "org"; scopeId: string };
+  extracted: ExtractedItemSets;
+}): Promise<void> {
+  const prepared = await prepareExtractedClaims(uploadClaimInputs(input),
+    { kind: "user", userId: input.userId }, { tenantId: input.tenantId, scope: input.scope });
+  await commitExtractedClaims(prepared);
+}
+
+export async function processUploadJob(job: Job<UploadJobData>): Promise<void> {
+  const { uploadId, tenantId, userId, storageKey, mimeType, originalName } = job.data;
+  const expectedArtifactId = job.data.replaceArtifactId ?? `art_${uploadId}`;
+  const upload = await prisma.documentUpload.findUniqueOrThrow({ where: { id: uploadId } });
+  if (upload.tenantId !== tenantId || upload.userId !== userId || upload.storageKey !== storageKey) {
+    throw new Error("UPLOAD_JOB_MISMATCH: Upload job does not match its database row");
+  }
+  if (upload.status === "done" && upload.artifactId === expectedArtifactId) return;
+  if (upload.status === "done") throw new Error("UPLOAD_JOB_MISMATCH: Upload already completed with another artifact");
+  await prisma.documentUpload.updateMany({ where: { id: uploadId, status: { not: "done" } },
+    data: { status: "processing" } });
 
   if (!isSupportedMimeType(mimeType)) {
     await prisma.documentUpload.update({
@@ -61,89 +108,57 @@ async function processUploadJob(job: Job<UploadJobData>): Promise<void> {
   }
 
   const isReplace = !!job.data.replaceArtifactId;
-  const artifactId = job.data.replaceArtifactId ?? `art_${uploadId}`;
-  const scopeType = job.data.scopeType ?? "individual";
-  const scopeId = job.data.scopeId ?? userId;
-  const visibility = job.data.visibility ?? "private";
-
-  if (isReplace) {
-    const storageKey = `${tenantId}/artifacts/${artifactId}/${originalName}`;
-    await putObject(storageKey, text, "text/markdown");
-    const parsedMeta = parseSkillFrontmatter(text);
-    await prisma.artifact.update({
-      where: { tenantId_id: { tenantId, id: artifactId } },
-      data: {
-        name: originalName,
-        description: text.slice(0, 200),
-        storageKey,
-        mimeType: "text/markdown",
-        sizeBytes: Buffer.byteLength(text, "utf-8"),
-        parsedMeta: parsedMeta as Prisma.InputJsonValue,
-      },
-    });
-    const chunkCount = await indexArtifactChunks({ artifactId, tenantId, content: text });
-    await prisma.artifact.update({ where: { tenantId_id: { tenantId, id: artifactId } }, data: { vectorized: true, chunkCount } });
-  } else {
-    await createArtifact({
-      id: artifactId,
-      tenantId,
-      name: originalName,
-      artifactType: "doc",
-      mimeType: "text/markdown",
-      content: text,
-      visibility: visibility as "private" | "project" | "org",
-      scope: { scopeType: scopeType as "individual" | "org", scopeId },
-      storedBy: userId,
-    });
-    if (job.data.folderId || job.data.path) {
-      await prisma.artifact.update({
-        where: { tenantId_id: { tenantId, id: artifactId } },
-        data: {
-          ...(job.data.folderId ? { folderId: job.data.folderId } : {}),
-          ...(job.data.path ? { path: job.data.path } : {})
-        }
-      });
-    }
+  const artifactId = expectedArtifactId;
+  const existingArtifact = isReplace
+    ? await prisma.artifact.findUniqueOrThrow({ where: { tenantId_id: { tenantId, id: artifactId } } })
+    : null;
+  const scopeType = (existingArtifact?.scopeType ?? job.data.scopeType ?? "individual") as "individual" | "org";
+  const scope = { scopeType,
+    scopeId: existingArtifact?.scopeId ?? job.data.scopeId ?? (scopeType === "org" ? tenantId : userId) };
+  if (job.data.visibility && !["private", "project", "org"].includes(job.data.visibility)) {
+    throw new Error("INVALID_VISIBILITY: Unsupported artifact visibility");
   }
-
-  if (job.data.runLlmExtraction) {
-    try {
-      const extracted = await extractFromText(text, "markdown");
-      const scope = { scopeType: scopeType as "individual" | "org", scopeId };
-
-      for (const fact of extracted.facts) {
-        const id = `doc_fact_${createHash("sha256").update(`${tenantId}:${artifactId}:${fact.key}`).digest("hex").slice(0, 16)}`;
-        await upsertFact({
-          id, tenantId, key: fact.key, valueJson: { value: fact.value },
-          confidence: fact.confidence, category: fact.category,
-          sourceRef: `artifact://${artifactId}`, storedBy: userId, scope,
-        });
-      }
-
-      for (const dec of extracted.decisions) {
-        const id = `doc_dec_${createHash("sha256").update(`${tenantId}:${artifactId}:${dec.title}`).digest("hex").slice(0, 16)}`;
-        await upsertDecision({
-          id, tenantId, title: dec.title, rationale: dec.rationale,
-          status: "open", sourceRef: `artifact://${artifactId}`, storedBy: userId, scope,
-        });
-      }
-
-      for (const task of extracted.tasks) {
-        const id = `doc_task_${createHash("sha256").update(`${tenantId}:${artifactId}:${task.title}`).digest("hex").slice(0, 16)}`;
-        await upsertTask({
-          id, tenantId, title: task.title, status: "open",
-          sourceRef: `artifact://${artifactId}`, storedBy: userId, scope,
-        });
-      }
-    } catch (err) {
-      console.error(`[upload-worker] LLM extraction failed for ${uploadId}:`, err);
+  const visibility = job.data.visibility as "private" | "project" | "org" | undefined;
+  const principal = { kind: "user" as const, userId };
+  const extracted = job.data.runLlmExtraction ? await extractFromText(text, "markdown") : null;
+  const prepared = extracted ? await prepareExtractedClaims(uploadClaimInputs({
+    tenantId, userId, artifactId, scope, extracted
+  }), principal, { tenantId, scope }) : null;
+  const objectKey = `${tenantId}/artifacts/${artifactId}/revisions/${randomUUID()}`;
+  const contentHash = createHash("sha256").update(text).digest("hex");
+  const operationKey = `upload:${uploadId}`;
+  const artifact = existingArtifact
+    ? { kind: "update" as const, prepared: await prepareArtifactUpdate({
+      tenantId, artifactId, principal, operationKey,
+      expectedUpdatedAt: existingArtifact.updatedAt.toISOString(),
+      expectedStorageKey: existingArtifact.storageKey,
+      name: originalName, description: text.slice(0, 200), storageKey: objectKey,
+      mimeType: "text/markdown", sizeBytes: Buffer.byteLength(text, "utf-8"),
+      contentHash, parsedMeta: parseSkillFrontmatter(text), inlineIndex: false
+    }) }
+    : { kind: "create" as const, prepared: await prepareArtifactCreate({
+      tenantId, artifactId, principal, operationKey,
+      name: originalName, description: text.slice(0, 200), artifactType: "doc",
+      mimeType: "text/markdown", storageKey: objectKey,
+      contentHash, sizeBytes: Buffer.byteLength(text, "utf-8"),
+      visibility: visibility ?? (scopeType === "org" ? "org" : "private"),
+      scope, storedBy: userId, folderId: job.data.folderId ?? null,
+      path: job.data.path ?? null, parsedMeta: {}, shouldIndex: true
+    }) };
+  await queueArtifactStorageCleanup(tenantId, objectKey);
+  try {
+    await putObject(objectKey, text, "text/markdown");
+    const committed = await commitUploadedArtifactDocument({ tenantId, userId, uploadId,
+      sourceStorageKey: storageKey, artifact, chunks: [], claims: prepared ?? undefined });
+    if (!committed) {
+      await releaseArtifactStorageCleanup(tenantId, objectKey);
+      return;
     }
+  } catch (error) {
+    await releaseArtifactStorageCleanup(tenantId, objectKey);
+    throw error;
   }
-
-  await prisma.documentUpload.update({
-    where: { id: uploadId },
-    data: { status: "done", artifactId },
-  });
+  console.log(`[upload-worker] processed ${uploadId} -> ${artifactId} (${JSON.stringify(originalName)})`);
 }
 
 export function startUploadWorker(connection: Redis): Worker<UploadJobData> {
@@ -156,14 +171,16 @@ export function startUploadWorker(connection: Redis): Worker<UploadJobData> {
     if (!job) return;
     console.error(`[upload-worker] job ${job.id} failed:`, err.message);
     try {
-      await prisma.documentUpload.update({
-        where: { id: job.data.uploadId },
-        data: { status: "failed", errorMessage: err.message.slice(0, 500) },
-      });
-    } catch {
-      // Best effort — DB update in failure handler should not throw
+      await recordUploadFailure(job.data.uploadId, err);
+    } catch (cleanupError) {
+      console.warn(`[upload-worker] could not record failure for ${job.id}:`, cleanupError);
     }
   });
 
   return worker;
+}
+
+export async function recordUploadFailure(uploadId: string, error: unknown): Promise<void> {
+  await prisma.documentUpload.updateMany({ where: { id: uploadId, status: { not: "done" } },
+    data: { status: "failed", errorMessage: formatContinuityError(error).slice(0, 500) } });
 }

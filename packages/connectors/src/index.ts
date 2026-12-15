@@ -3,4 +3,8 @@ export * from "./registry.js";
 export { FakeAdapter, type FakeUnit } from "./fake/fake-adapter.js";
 export { encrypt, decrypt } from "./crypto.js";
 export { NotionAdapter } from "./notion/notion-adapter.js";
+export { GitHubAdapter } from "./github/github-adapter.js";
+export { LinearAdapter } from "./linear/linear-adapter.js";
+export { ConfluenceAdapter } from "./confluence/confluence-adapter.js";
+export { GoogleDriveAdapter } from "./google-drive/google-drive-adapter.js";
 export { blocksToMarkdown, richTextToMarkdown } from "./notion/blocks-to-markdown.js";

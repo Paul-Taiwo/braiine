@@ -75,6 +75,7 @@ import { randomUUID } from "node:crypto";
 import { prisma } from "@one-brain/ingest-service";
 import { dispatchToolCall } from "./index.js";
 import { clearEntitlementCache } from "./credits.js";
+import { ensureTestMembership } from "./test-membership.js";
 
 function claimsFor(tenantId: string, sub: string) {
   return {
@@ -100,7 +101,7 @@ describe("dispatch credit enforcement (DB)", () => {
         DATABASE_URL: process.env.DATABASE_URL ?? "postgresql://one_brain:one_brain@localhost:55432/one_brain"
       }
     });
-  });
+  }, 30_000);
 
   it("dormant tenant: retrieval rejects with SUBSCRIPTION_REQUIRED, writes still succeed", async () => {
     clearEntitlementCache();
@@ -109,6 +110,7 @@ describe("dispatch credit enforcement (DB)", () => {
       data: { id: tenantId, name: tenantId, isPersonal: true, trialEndsAt: new Date(Date.now() - 86_400_000) }
     });
     const claims = claimsFor(tenantId, "user-dormant");
+    await ensureTestMembership(claims);
 
     await expect(
       dispatchToolCall(

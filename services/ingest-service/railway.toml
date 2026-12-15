@@ -18,6 +18,9 @@
 #     connector roots with extractFacts enabled.
 #   EMBEDDING_PROVIDER / OPENAI_EMBEDDING_MODEL — see .env.example.
 #   NOTION_CLIENT_ID / NOTION_CLIENT_SECRET — required once Notion syncs run.
+#   Every other source's keys, the same set as platform-api (see
+#   services/platform-api/.env.example). The worker only syncs a source
+#   whose full set is present.
 
 [build]
 builder = "DOCKERFILE"

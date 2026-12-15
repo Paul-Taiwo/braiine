@@ -12,6 +12,150 @@ export const KnowledgeItemDtoSchema = z.object({
   metadata: z.record(z.string(), z.unknown()),
 });
 
+export const KnowledgeTaskStatusUpdateSchema = z.object({
+  status: z.enum(['open', 'blocked', 'done']),
+  expectedRevision: z.number().int().nonnegative(),
+  operationId: z.string().min(1),
+});
+
+export type KnowledgeTaskStatusUpdate = z.infer<typeof KnowledgeTaskStatusUpdateSchema>;
+
+export const FolderCreateWriteSchema = z.object({
+  tenantId: z.string().min(1),
+  folderId: z.string().min(1),
+  name: z.string().min(1),
+  description: z.string().optional(),
+  folderKind: z.enum(['skills', 'docs', 'data', 'connector']),
+  parentId: z.string().optional(),
+  scope: z.object({
+    scopeType: z.enum(['individual', 'org', 'project']),
+    scopeId: z.string().min(1),
+  }),
+  operationKey: z.string().min(1).max(255),
+});
+
+export type FolderCreateWrite = z.infer<typeof FolderCreateWriteSchema>;
+
+export const FolderUpdateWriteSchema = z.object({
+  tenantId: z.string().min(1),
+  folderId: z.string().min(1),
+  name: z.string().min(1).optional(),
+  description: z.string().nullable().optional(),
+  operationKey: z.string().min(1).max(255),
+});
+
+export type FolderUpdateWrite = z.infer<typeof FolderUpdateWriteSchema>;
+
+export const FolderDeleteWriteSchema = z.object({
+  tenantId: z.string().min(1),
+  folderId: z.string().min(1),
+  operationKey: z.string().min(1).max(255),
+});
+
+export type FolderDeleteWrite = z.infer<typeof FolderDeleteWriteSchema>;
+
+export const ArtifactReparentWriteSchema = z.object({
+  tenantId: z.string().min(1),
+  artifactId: z.string().min(1),
+  folderId: z.string().min(1).nullable(),
+  operationKey: z.string().min(1).max(255),
+});
+
+export type ArtifactReparentWrite = z.infer<typeof ArtifactReparentWriteSchema>;
+
+export const ArtifactLifecycleWriteSchema = z.object({
+  kind: z.enum(['artifact.archive', 'artifact.restore']),
+  tenantId: z.string().min(1),
+  artifactId: z.string().min(1),
+  operationKey: z.string().min(1).max(255),
+});
+
+export type ArtifactLifecycleWrite = z.infer<typeof ArtifactLifecycleWriteSchema>;
+
+export const ArtifactCreateWriteSchema = z.object({
+  tenantId: z.string().min(1),
+  artifactId: z.string().min(1),
+  name: z.string().min(1),
+  description: z.string().nullable().optional(),
+  artifactType: z.enum(['skill', 'doc', 'data', 'template', 'persona']),
+  mimeType: z.string().min(1),
+  storageKey: z.string().min(1),
+  contentHash: z.string().regex(/^[a-f0-9]{64}$/),
+  sizeBytes: z.number().int().nonnegative(),
+  visibility: z.enum(['private', 'project', 'org']),
+  scope: z.object({
+    scopeType: z.enum(['individual', 'project', 'org']),
+    scopeId: z.string().min(1),
+  }),
+  parsedMeta: z.record(z.string(), z.unknown()),
+  storedBy: z.string().min(1),
+  folderId: z.string().min(1).nullable().optional(),
+  path: z.string().nullable().optional(),
+  shouldIndex: z.boolean(),
+  operationKey: z.string().min(1).max(255),
+});
+
+export type ArtifactCreateWrite = z.infer<typeof ArtifactCreateWriteSchema>;
+
+export const ArtifactUpdateWriteSchema = z.object({
+  tenantId: z.string().min(1),
+  artifactId: z.string().min(1),
+  expectedUpdatedAt: z.string().datetime(),
+  expectedStorageKey: z.string().min(1),
+  name: z.string().min(1).optional(),
+  description: z.string().nullable().optional(),
+  storageKey: z.string().min(1).optional(),
+  contentHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  mimeType: z.string().min(1).optional(),
+  sizeBytes: z.number().int().nonnegative().optional(),
+  parsedMeta: z.record(z.string(), z.unknown()).optional(),
+  inlineIndex: z.boolean().optional(),
+  restoreConnectorVisibility: z.boolean().optional(),
+  operationKey: z.string().min(1).max(255),
+});
+
+export type ArtifactUpdateWrite = z.infer<typeof ArtifactUpdateWriteSchema>;
+
+export const ArtifactDeleteWriteSchema = z.object({
+  tenantId: z.string().min(1),
+  artifactId: z.string().min(1),
+  operationKey: z.string().min(1).max(255),
+});
+
+export type ArtifactDeleteWrite = z.infer<typeof ArtifactDeleteWriteSchema>;
+
+export const SkillImportWriteSchema = z.object({
+  tenantId: z.string().min(1),
+  rootFolderId: z.string().min(1),
+  operationKey: z.string().min(1).max(255),
+  sourceUrl: z.string().url(),
+  sourceCommitSha: z.string().nullable(),
+  scope: z.object({
+    scopeType: z.enum(['individual', 'org', 'project']),
+    scopeId: z.string().min(1),
+  }),
+  folders: z.array(z.object({
+    id: z.string().min(1),
+    name: z.string().min(1),
+    description: z.string().nullable(),
+    parentId: z.string().nullable(),
+  })).min(1),
+  artifacts: z.array(z.object({
+    id: z.string().min(1),
+    name: z.string().min(1),
+    description: z.string().nullable(),
+    folderId: z.string().min(1),
+    mimeType: z.string().min(1),
+    storageKey: z.string().min(1),
+    contentHash: z.string().regex(/^[a-f0-9]{64}$/),
+    sizeBytes: z.number().int().nonnegative(),
+    parsedMeta: z.record(z.string(), z.unknown()),
+    shouldIndex: z.boolean(),
+  })).min(1).max(200),
+});
+
+export type SkillImportWrite = z.infer<typeof SkillImportWriteSchema>;
+
 export const KnowledgeTreeNodeSchema = z.object({
   scope: z.string(),
   scopeId: z.string(),

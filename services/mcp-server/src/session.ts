@@ -21,7 +21,8 @@ const READ_TOOLS = new Set([
   "brain_resume_state",
   "brain_handoff_state",
   "brain_profile",
-  "brain_fact_history"
+  "brain_fact_history",
+  "brain_decision_history"
 ]);
 
 export class SessionTracker {

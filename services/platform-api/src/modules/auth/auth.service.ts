@@ -10,7 +10,9 @@ import {
   UnprocessableEntityException,
 } from '@nestjs/common';
 import { trialEndDate } from '@one-brain/billing';
+import { createTenant } from '@one-brain/continuity-writes';
 import { SessionDtoSchema, type SessionDto } from '@one-brain/contracts';
+import { isAccessSessionActive as isDbAccessSessionActive } from '@one-brain/db';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
@@ -31,7 +33,7 @@ function getJwtSecret(): string {
   return secret;
 }
 
-const DUMMY_HASH = '$2b$12$dummyhash.for.timing.safety.padding.padding.padding';
+const DUMMY_HASH = '$2b$12$6vNNoFIaOkK15iD1XBi89OfsBNX0nJn4n/UP67nN6OAZQ9MKmylqK';
 
 // In-memory login rate limiter: 5 failures per IP per 15 min → 429
 const RATE_WINDOW_MS = 15 * 60 * 1000;
@@ -140,8 +142,8 @@ export class AuthService {
       profile = await fetchGithubProfile(tokens.accessToken);
     }
 
-    const { userId, tenantId, roles } = await this.resolveAccount(profile, tokens);
-    return this._issueTokenPair(userId, tenantId, roles[0]);
+    const { userId, tenantId } = await this.resolveAccount(profile, tokens);
+    return this._issueTokenPair(userId, tenantId);
   }
 
   private async resolveAccount(
@@ -171,7 +173,7 @@ export class AuthService {
         const tenantId = randomUUID();
         const displayName = existing.user.name ?? existing.user.email.split('@')[0];
         await this.prisma.client.$transaction(async (tx) => {
-          await tx.tenant.create({ data: { id: tenantId, name: `${displayName}'s workspace`, isPersonal: true, trialEndsAt: trialEndDate() } });
+          await createTenant(tx, { id: tenantId, name: `${displayName}'s workspace`, isPersonal: true, trialEndsAt: trialEndDate() });
           await tx.userTenantMembership.create({ data: { userId: existing.user.id, tenantId, role: 'owner' } });
         });
         membership = { tenantId, role: 'owner' } as typeof membership;
@@ -227,13 +229,11 @@ export class AuthService {
     const tenantId = randomUUID();
 
     await this.prisma.client.$transaction(async (tx) => {
-      await tx.tenant.create({
-        data: {
-          id: tenantId,
-          name: `${profile.name ?? profile.email.split('@')[0]}'s workspace`,
-          isPersonal: true,
-          trialEndsAt: trialEndDate(),
-        },
+      await createTenant(tx, {
+        id: tenantId,
+        name: `${profile.name ?? profile.email.split('@')[0]}'s workspace`,
+        isPersonal: true,
+        trialEndsAt: trialEndDate(),
       });
 
       await tx.user.create({
@@ -278,6 +278,7 @@ export class AuthService {
         exp: decoded.exp as number,
         iat: decoded.iat as number,
         jti: decoded.jti as string,
+        sessionId: typeof decoded.session_id === 'string' ? decoded.session_id : undefined,
       };
     } catch {
       return null;
@@ -285,8 +286,7 @@ export class AuthService {
   }
 
   async buildSession(sessionUser: SessionUserContext | null): Promise<SessionDto> {
-    if (!sessionUser) {
-      return SessionDtoSchema.parse({
+    const unauthenticated = () => SessionDtoSchema.parse({
         authenticated: false,
         user: null,
         tenant: null,
@@ -295,12 +295,21 @@ export class AuthService {
         issuedAt: null,
         expiresAt: null,
       });
-    }
+    if (!sessionUser) return unauthenticated();
+    if (!(await this.isAccessSessionActive(sessionUser))) return unauthenticated();
 
-    const [user, tenant, subscription, usageRecord] = await Promise.all([
+    const [user, membership, personalMembership, tenant, subscription, usageRecord] = await Promise.all([
       this.prisma.client.user.findUnique({
         where: { id: sessionUser.id },
         select: { id: true, email: true, name: true, avatarUrl: true },
+      }),
+      this.prisma.client.userTenantMembership.findUnique({
+        where: { userId_tenantId: { userId: sessionUser.id, tenantId: sessionUser.tenantId } },
+        select: { role: true },
+      }),
+      this.prisma.client.userTenantMembership.findFirst({
+        where: { userId: sessionUser.id, tenant: { isPersonal: true } },
+        select: { tenantId: true },
       }),
       this.prisma.client.tenant.findUnique({
         where: { id: sessionUser.tenantId },
@@ -319,16 +328,17 @@ export class AuthService {
         select: { operationCount: true },
       }),
     ]);
+    if (!user || !membership) return unauthenticated();
 
     return SessionDtoSchema.parse({
       authenticated: true,
-      user: user ? {
+      user: {
         id: user.id,
         email: user.email,
         name: user.name,
         avatarUrl: user.avatarUrl,
-        roles: sessionUser.roles,
-      } : null,
+        roles: [membership.role],
+      },
       tenant: {
         id: sessionUser.tenantId,
         name: tenant?.name ?? null,
@@ -342,7 +352,7 @@ export class AuthService {
         current: usageRecord?.operationCount ?? 0,
         limit: subscription ? null : 500,
       },
-      personalTenantId: sessionUser.personalTenantId ?? null,
+      personalTenantId: personalMembership?.tenantId ?? null,
       issuedAt: new Date(sessionUser.iat * 1000).toISOString(),
       expiresAt: new Date(sessionUser.exp * 1000).toISOString(),
     });
@@ -368,9 +378,8 @@ export class AuthService {
     const tenantId = randomUUID();
 
     await this.prisma.client.$transaction(async (tx) => {
-      await tx.tenant.create({
-        data: { id: tenantId, name: `${name ?? email.split('@')[0]}'s workspace`, isPersonal: true, trialEndsAt: trialEndDate() },
-      });
+      await createTenant(tx,
+        { id: tenantId, name: `${name ?? email.split('@')[0]}'s workspace`, isPersonal: true, trialEndsAt: trialEndDate() });
       await tx.user.create({
         data: { id: userId, email, name: name ?? null },
       });
@@ -416,7 +425,7 @@ export class AuthService {
       this.logger.error('Failed to send welcome email', err);
     });
 
-    return this._issueTokenPair(user.id, membership.tenantId, membership.role);
+    return this._issueTokenPair(user.id, membership.tenantId);
   }
 
   async resendVerification(email: string): Promise<void> {
@@ -493,7 +502,7 @@ export class AuthService {
       const tenantId = randomUUID();
       const displayName = user.name ?? user.email.split('@')[0];
       await this.prisma.client.$transaction(async (tx) => {
-        await tx.tenant.create({ data: { id: tenantId, name: `${displayName}'s workspace`, isPersonal: true } });
+        await createTenant(tx, { id: tenantId, name: `${displayName}'s workspace`, isPersonal: true });
         await tx.userTenantMembership.create({ data: { userId: user.id, tenantId, role: 'owner' } });
       });
       membership = { tenantId, role: 'owner' } as typeof membership;
@@ -506,7 +515,7 @@ export class AuthService {
       if (preferred) membership = preferred as typeof membership;
     }
 
-    return this._issueTokenPair(user.id, membership.tenantId, membership.role);
+    return this._issueTokenPair(user.id, membership.tenantId);
   }
 
   async addPassword(userId: string, newPassword: string): Promise<void> {
@@ -649,9 +658,8 @@ export class AuthService {
         await tx.userPassword.create({ data: { userId, passwordHash } });
 
         // Create personal tenant (user's own workspace for personal knowledge)
-        await tx.tenant.create({
-          data: { id: personalTenantId, name: `${name ?? invite.email.split('@')[0]}'s workspace`, isPersonal: true, trialEndsAt: trialEndDate() },
-        });
+        await createTenant(tx, { id: personalTenantId, name: `${name ?? invite.email.split('@')[0]}'s workspace`,
+          isPersonal: true, trialEndsAt: trialEndDate() });
         await tx.userTenantMembership.create({
           data: { userId, tenantId: personalTenantId, role: 'owner' },
         });
@@ -664,19 +672,29 @@ export class AuthService {
       });
     }
 
-    return this._issueTokenPair(userId, invite.tenantId, invite.role);
+    return this._issueTokenPair(userId, invite.tenantId);
   }
 
   // ── Token pair (access + refresh) ─────────────────────────────────
 
-  async _issueTokenPair(userId: string, tenantId: string, role: string): Promise<{ accessToken: string; refreshToken: string }> {
+  async _issueTokenPair(userId: string, tenantId: string, sessionId: string = randomUUID()): Promise<{ accessToken: string; refreshToken: string }> {
     const rawRefresh = randomBytes(32).toString('hex');
     const tokenHash = createHash('sha256').update(rawRefresh).digest('hex');
 
-    const personalTenant = await this.prisma.client.userTenantMembership.findFirst({
-      where: { userId, tenant: { isPersonal: true } },
-      select: { tenantId: true },
-    });
+    const [membership, personalTenant] = await Promise.all([
+      this.prisma.client.userTenantMembership.findUnique({
+        where: { userId_tenantId: { userId, tenantId } },
+        select: { role: true },
+      }),
+      this.prisma.client.userTenantMembership.findFirst({
+        where: { userId, tenant: { isPersonal: true } },
+        select: { tenantId: true },
+      }),
+    ]);
+    if (!membership) throw new UnauthorizedException('NO_WORKSPACE_ACCESS');
+    if (await this.isSessionFamilyRevoked(userId, sessionId)) {
+      throw new UnauthorizedException('SESSION_REVOKED');
+    }
     const personalTenantId = personalTenant?.tenantId;
 
     await this.prisma.client.refreshToken.create({
@@ -684,6 +702,7 @@ export class AuthService {
         id: randomUUID(),
         userId,
         tenantId,
+        sessionId,
         tokenHash,
         expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
       },
@@ -694,7 +713,8 @@ export class AuthService {
         sub: userId,
         tenant_id: tenantId,
         personal_tenant_id: personalTenantId,
-        roles: [role],
+        session_id: sessionId,
+        roles: [membership.role],
         scopes: ['brain.read', 'brain.write'],
       },
       getJwtSecret(),
@@ -713,6 +733,15 @@ export class AuthService {
     if (!record || record.oauthClientId !== null) throw new UnauthorizedException('Invalid refresh token');
     if (record.expiresAt < new Date()) throw new UnauthorizedException('Refresh token expired');
     if (record.revokedAt) throw new UnauthorizedException('Refresh token revoked');
+    if (record.sessionId && await this.isSessionFamilyRevoked(record.userId, record.sessionId)) {
+      throw new UnauthorizedException('SESSION_REVOKED');
+    }
+
+    const membership = await this.prisma.client.userTenantMembership.findUnique({
+      where: { userId_tenantId: { userId: record.userId, tenantId: record.tenantId } },
+      select: { role: true },
+    });
+    if (!membership) throw new UnauthorizedException('NO_WORKSPACE_ACCESS');
 
     // Atomic single-use rotation: exactly one concurrent caller can flip rotatedAt.
     const rotated = await this.prisma.client.refreshToken.updateMany({
@@ -721,21 +750,43 @@ export class AuthService {
     });
     if (rotated.count === 0) throw new UnauthorizedException('Refresh token already used');
 
-    // Look up role for new token pair
-    const membership = await this.prisma.client.userTenantMembership.findFirst({
-      where: { userId: record.userId, tenantId: record.tenantId },
-    });
-    const role = membership?.role ?? 'member';
+    return this._issueTokenPair(record.userId, record.tenantId, record.sessionId ?? undefined);
+  }
 
-    return this._issueTokenPair(record.userId, record.tenantId, role);
+  async isAccessSessionActive(sessionUser: SessionUserContext): Promise<boolean> {
+    if (!sessionUser.sessionId) return true;
+    return isDbAccessSessionActive(this.prisma.client, sessionUser.id, sessionUser.sessionId);
+  }
+
+  private async isSessionFamilyRevoked(userId: string, sessionId: string): Promise<boolean> {
+    const revoked = await this.prisma.client.refreshToken.findFirst({
+      where: {
+        userId,
+        sessionId,
+        revokedAt: { not: null },
+      },
+      select: { id: true },
+    });
+    return revoked !== null;
+  }
+
+  async revokeAccessSession(accessToken: string | undefined): Promise<void> {
+    const sessionUser = this.parseSessionUser(accessToken);
+    if (!sessionUser?.sessionId) return;
+    await this.prisma.client.refreshToken.updateMany({
+      where: { userId: sessionUser.id, sessionId: sessionUser.sessionId, revokedAt: null },
+      data: { revokedAt: new Date() },
+    });
   }
 
   async revokeRefreshToken(rawRefreshToken: string): Promise<void> {
     const tokenHash = createHash('sha256').update(rawRefreshToken).digest('hex');
     const record = await this.prisma.client.refreshToken.findUnique({ where: { tokenHash } });
     if (!record) return;
-    await this.prisma.client.refreshToken.update({
-      where: { id: record.id },
+    await this.prisma.client.refreshToken.updateMany({
+      where: record.sessionId
+        ? { userId: record.userId, sessionId: record.sessionId, revokedAt: null }
+        : { id: record.id },
       data: { revokedAt: new Date() },
     });
   }
@@ -762,7 +813,7 @@ export class AuthService {
       where: { userId_tenantId: { userId, tenantId: targetTenantId } },
     });
     if (!membership) throw new ForbiddenException('NO_WORKSPACE_ACCESS');
-    return this._issueTokenPair(userId, targetTenantId, membership.role);
+    return this._issueTokenPair(userId, targetTenantId);
   }
 
   private validatePasswordStrength(password: string): void {

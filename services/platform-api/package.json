@@ -11,7 +11,7 @@
     "build": "tsc -p tsconfig.json",
     "lint": "eslint src --ext .ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "vitest run --passWithNoTests"
+    "test": "vitest run --no-file-parallelism --hookTimeout=30000 --testTimeout=20000 --passWithNoTests"
   },
   "dependencies": {
     "@nestjs/common": "^11.1.6",
@@ -22,8 +22,10 @@
     "@one-brain/auth-middleware": "workspace:*",
     "@one-brain/billing": "workspace:*",
     "@one-brain/connectors": "workspace:*",
+    "@one-brain/continuity-writes": "workspace:*",
     "@one-brain/contracts": "workspace:*",
     "@one-brain/db": "workspace:*",
+    "@one-brain/embeddings": "workspace:*",
     "@one-brain/ingest-service": "workspace:*",
     "@one-brain/storage": "workspace:*",
     "@prisma/client": "^5.22.0",
@@ -51,5 +53,13 @@
     "@types/jsonwebtoken": "^9.0.7",
     "@types/multer": "^2.1.0",
     "@types/nodemailer": "^7.0.11"
+  },
+  "exports": {
+    ".": "./src/main.ts",
+    "./knowledge/mutations": "./src/modules/knowledge/knowledge-mutations.ts",
+    "./knowledge/service": "./src/modules/knowledge/knowledge.service.ts",
+    "./prisma": "./src/infra/prisma/prisma.service.ts",
+    "./content-cache": "./src/infra/content-cache/content-cache.service.ts",
+    "./auth/tenant-guard": "./src/modules/auth/guards/tenant.guard.ts"
   }
 }

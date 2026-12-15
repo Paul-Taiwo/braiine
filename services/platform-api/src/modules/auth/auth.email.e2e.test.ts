@@ -2,12 +2,15 @@
  * E2E tests for email/password auth flow.
  * Each test gets its own isolated account via makeUser() — no shared mutable state.
  */
-import { beforeAll, afterAll, describe, expect, it } from "vitest";
-import { BadRequestException, ConflictException, ForbiddenException, UnauthorizedException, UnprocessableEntityException } from "@nestjs/common";
+import { beforeAll, afterAll, describe, expect, it, vi } from "vitest";
+import { BadRequestException, ConflictException, ForbiddenException, UnauthorizedException, UnprocessableEntityException, type ExecutionContext } from "@nestjs/common";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { PrismaClient } from "@prisma/client";
 import { Redis } from "ioredis";
+import bcrypt from "bcryptjs";
 import { AuthService, _resetLoginFailures, _resetResendAttempts } from "./auth.service.js";
+import { JwtAuthGuard } from "./guards/jwt-auth.guard.js";
+import { OAuthService } from "../oauth/oauth.service.js";
 import { EmailService } from "./email/email.service.js";
 import { PrismaService } from "../../infra/prisma/prisma.service.js";
 import { RedisService } from "../../infra/redis/redis.service.js";
@@ -96,6 +99,17 @@ describe("register", () => {
 
     const user = await rawPrisma.user.findUnique({ where: { email } });
     expect(user!.emailVerifiedAt).toBeNull();
+  });
+
+  it("seeds the starter conventions in the new personal workspace", async () => {
+    const { userId } = await makeUser("starters");
+    const membership = await rawPrisma.userTenantMembership.findFirstOrThrow({ where: { userId } });
+    const conventions = await rawPrisma.convention.findMany({ where: { tenantId: membership.tenantId },
+      select: { key: true, scopeType: true, scopeId: true } });
+    expect(conventions.map((convention) => convention.key).sort())
+      .toEqual(["facts.store_outcomes", "handoff.always_store", "resume.call_first"]);
+    expect(conventions.every((convention) => convention.scopeType === "org"
+      && convention.scopeId === membership.tenantId)).toBe(true);
   });
 
   it("throws ConflictException with structured error for duplicate email", async () => {
@@ -251,19 +265,24 @@ describe("login", () => {
     }
   }, 20000);
 
-  it("unknown vs wrong-password respond within similar time (mitigates user enumeration)", async () => {
-    const { email, password } = await makeUser("login-timing");
+  it("runs a valid cost-12 bcrypt comparison for unknown and wrong-password logins", async () => {
+    const { email } = await makeUser("login-timing");
+    const compare = vi.spyOn(bcrypt, "compare");
+    try {
+      await authService.login(makeEmail("ghost-timing"), "Whatever1!").catch(() => {});
+      const unknownHash = compare.mock.calls.at(-1)?.[1];
+      expect(typeof unknownHash).toBe("string");
+      expect(bcrypt.getRounds(unknownHash as string)).toBe(12);
+      expect(await bcrypt.compare("one-brain-dummy-password", unknownHash as string)).toBe(true);
 
-    const t1 = Date.now();
-    await authService.login(makeEmail("ghost-timing"), "Whatever1!").catch(() => {});
-    const unknownMs = Date.now() - t1;
-
-    const t2 = Date.now();
-    await authService.login(email, "WrongPass1!").catch(() => {});
-    const wrongMs = Date.now() - t2;
-
-    void password;
-    expect(Math.abs(unknownMs - wrongMs)).toBeLessThan(800);
+      await authService.login(email, "WrongPass1!").catch(() => {});
+      const storedHash = compare.mock.calls.at(-1)?.[1];
+      expect(typeof storedHash).toBe("string");
+      expect(bcrypt.getRounds(storedHash as string)).toBe(12);
+      expect(storedHash).not.toBe(unknownHash);
+    } finally {
+      compare.mockRestore();
+    }
   });
 });
 
@@ -365,6 +384,14 @@ describe("resetPassword", () => {
 });
 
 describe("token refresh", () => {
+  it("does not refresh or report an active session after workspace membership is removed", async () => {
+    const { userId, accessToken, refreshToken } = await makeUser("refresh-revoked-membership");
+    await rawPrisma.userTenantMembership.deleteMany({ where: { userId } });
+    await expect(authService.refreshAccessToken(refreshToken)).rejects.toBeInstanceOf(UnauthorizedException);
+    const session = await authService.buildSession(authService.parseSessionUser(accessToken));
+    expect(session.authenticated).toBe(false);
+  });
+
   it("login issues both access + refresh tokens", async () => {
     const { accessToken, refreshToken } = await makeUser("refresh-login");
     expect(accessToken.split(".").length).toBe(3);
@@ -403,9 +430,86 @@ describe("token refresh", () => {
   });
 
   it("logout revokes refresh token", async () => {
-    const { refreshToken } = await makeUser("refresh-logout");
+    const { accessToken, refreshToken } = await makeUser("refresh-logout");
+    const guard = new JwtAuthGuard(authService);
+    const context = {
+      switchToHttp: () => ({ getRequest: () => ({ cookies: { session: accessToken }, headers: {} }) }),
+    } as unknown as ExecutionContext;
+    expect((await authService.buildSession(authService.parseSessionUser(accessToken))).authenticated).toBe(true);
+    await expect(guard.canActivate(context)).resolves.toBe(true);
     await authService.revokeRefreshToken(refreshToken);
     await expect(authService.refreshAccessToken(refreshToken)).rejects.toBeInstanceOf(UnauthorizedException);
+    expect((await authService.buildSession(authService.parseSessionUser(accessToken))).authenticated).toBe(false);
+    await expect(guard.canActivate(context)).rejects.toBeInstanceOf(UnauthorizedException);
+  });
+
+  it("logout revokes earlier access tokens in the same rotated session but not a second login", async () => {
+    const { email, password, userId, accessToken: firstAccess, refreshToken: firstRefresh } = await makeUser("logout-rotated");
+    const rotated = await authService.refreshAccessToken(firstRefresh);
+    const otherLogin = await authService.login(email, password);
+
+    await authService.revokeRefreshToken(rotated.refreshToken);
+
+    expect((await authService.buildSession(authService.parseSessionUser(firstAccess))).authenticated).toBe(false);
+    expect((await authService.buildSession(authService.parseSessionUser(rotated.accessToken))).authenticated).toBe(false);
+    expect((await authService.buildSession(authService.parseSessionUser(otherLogin.accessToken))).authenticated).toBe(true);
+    await expect(authService.refreshAccessToken(rotated.refreshToken)).rejects.toBeInstanceOf(UnauthorizedException);
+
+    // Simulate a refresh insert that commits just after logout updated the family.
+    const oldSession = authService.parseSessionUser(firstAccess)!;
+    await rawPrisma.refreshToken.create({
+      data: {
+        userId, tenantId: oldSession.tenantId, sessionId: oldSession.sessionId,
+        tokenHash: randomUUID(), expiresAt: new Date(Date.now() + 60_000),
+      },
+    });
+    expect((await authService.buildSession(oldSession)).authenticated).toBe(false);
+  });
+
+  it("can revoke a bearer-only login session without a refresh cookie", async () => {
+    const { accessToken, refreshToken } = await makeUser("logout-bearer");
+    await authService.revokeAccessSession(accessToken);
+    expect((await authService.buildSession(authService.parseSessionUser(accessToken))).authenticated).toBe(false);
+    await expect(authService.refreshAccessToken(refreshToken)).rejects.toBeInstanceOf(UnauthorizedException);
+  });
+
+  it("OAuth revocation invalidates access tokens from every rotation in that client session", async () => {
+    const { userId } = await makeUser("oauth-revocation");
+    const membership = await rawPrisma.userTenantMembership.findFirstOrThrow({ where: { userId } });
+    const oauth = new OAuthService(prismaService);
+    const client = await oauth.registerClient({
+      client_name: "Revocation test client",
+      redirect_uris: ["http://localhost:49152/callback"],
+      scope: "brain.read",
+    });
+    try {
+      const verifier = randomBytes(32).toString("base64url");
+      const code = await oauth.issueAuthorizationCode({
+        clientId: client.client_id, userId, tenantId: membership.tenantId,
+        redirectUri: "http://localhost:49152/callback", scopes: ["brain.read"],
+        codeChallenge: createHash("sha256").update(verifier).digest("base64url"),
+      });
+      const first = await oauth.exchangeAuthorizationCode({
+        code, code_verifier: verifier, client_id: client.client_id,
+        redirect_uri: "http://localhost:49152/callback",
+      });
+      const rotated = await oauth.exchangeRefreshToken({
+        refresh_token: first.refresh_token, client_id: client.client_id,
+      });
+      expect((await authService.buildSession(authService.parseSessionUser(first.access_token))).authenticated).toBe(true);
+      expect(await oauth.parseSessionFromCookie(first.access_token)).toEqual({ userId, tenantId: membership.tenantId });
+
+      await oauth.revokeToken({ token: rotated.refresh_token });
+
+      expect((await authService.buildSession(authService.parseSessionUser(first.access_token))).authenticated).toBe(false);
+      expect((await authService.buildSession(authService.parseSessionUser(rotated.access_token))).authenticated).toBe(false);
+      expect(await oauth.parseSessionFromCookie(first.access_token)).toBeNull();
+      await expect(oauth.exchangeRefreshToken({
+        refresh_token: rotated.refresh_token, client_id: client.client_id,
+      })).rejects.toBeInstanceOf(BadRequestException);
+    } finally {
+      await rawPrisma.oAuthClient.delete({ where: { id: client.client_id } });
+    }
   });
 });
 
