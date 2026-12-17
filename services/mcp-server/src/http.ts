@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { stderr, exit } from "node:process";
 import express, { type Request, type Response, type NextFunction } from "express";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -9,11 +10,16 @@ import { buildMcpServer, loadClaims, SERVER_NAME, SERVER_VERSION } from "./mcp-s
 import { buildCaptureHook } from "./capture.js";
 import { isHookToken, verifyHookToken, toClaims as hookTokenToClaims, recordHookTokenUsage } from "./hook-auth/index.js";
 import { bindHttpAccess } from "./access.js";
+import { dispatchToolCall } from "./index.js";
 
 type AuthedRequest = Request & { mcpClaims?: Claims };
 
 const DEFAULT_PORT = 3030;
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
+const HOOK_EVENT_NAME_KEYS = ["hook_event_name", "event_name", "event"] as const;
+const DEFAULT_HOOK_EVENT_NAME = "event";
+
+type HttpAppOptions = { hookTokenOnly?: boolean };
 
 function getAuthServerUrl(): string {
   return process.env.OAUTH_AUTHORIZATION_SERVER ?? 'http://localhost:4010';
@@ -110,7 +116,48 @@ async function authMiddleware(req: AuthedRequest, res: Response, next: NextFunct
   }
 }
 
-export function createHttpApp(): express.Express {
+function requireHookToken(req: Request, res: Response, next: NextFunction): void {
+  if (isHookToken(req.headers.authorization)) {
+    next();
+    return;
+  }
+  res.setHeader('WWW-Authenticate', buildWwwAuthenticate(req, 'invalid_token'));
+  res.status(401).json({ jsonrpc: "2.0", id: null, error: { code: -32001, message: "Hook token required" } });
+}
+
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function hookEventType(event: Record<string, unknown>): string {
+  const name = HOOK_EVENT_NAME_KEYS.map((key) => event[key]).find((value) => typeof value === "string" && value.length > 0);
+  return `hook.${typeof name === "string" ? name.toLowerCase() : DEFAULT_HOOK_EVENT_NAME}`;
+}
+
+const MAX_CLIENT_SESSION_ID_CHARS = 128;
+
+export function sessionKey(claims: Claims, clientId?: string): string {
+  const base = `${claims.sub}:${claims.tenant_id}`;
+  const echoPrefix = `${base}:`;
+  const suffix = clientId?.startsWith(echoPrefix) ? clientId.slice(echoPrefix.length) : clientId === base ? "" : clientId;
+  if (!suffix) return base;
+  return `${base}:${suffix.length > MAX_CLIENT_SESSION_ID_CHARS ? createHash("sha256").update(suffix).digest("hex") : suffix}`;
+}
+
+function sessionHeader(req: Request): string | undefined {
+  const header = req.headers["x-mcp-session-id"];
+  return typeof header === "string" ? header : undefined;
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function hookClientId(req: Request, event: Record<string, unknown>): string | undefined {
+  return nonEmptyString(event.session_id) ?? nonEmptyString(event.conversation_id) ?? sessionHeader(req);
+}
+
+export function createHttpApp(options: HttpAppOptions = {}): express.Express {
   const app = express();
   app.set('trust proxy', true);
   app.use(express.json({ limit: MAX_BODY_BYTES }));
@@ -130,18 +177,16 @@ export function createHttpApp(): express.Express {
     });
   });
 
-  app.post("/mcp", authMiddleware, async (req: AuthedRequest, res) => {
+  const mcpGuards = options.hookTokenOnly ? [requireHookToken, authMiddleware] : [authMiddleware];
+
+  app.post("/mcp", ...mcpGuards, async (req: AuthedRequest, res) => {
     const claims = req.mcpClaims;
     if (!claims) {
       res.setHeader('WWW-Authenticate', buildWwwAuthenticate(req, 'invalid_token'));
       res.status(401).json({ jsonrpc: "2.0", id: null, error: { code: -32001, message: "Unauthorized" } });
       return;
     }
-    const sessionHeader = req.headers['x-mcp-session-id'];
-    const sessionId =
-      typeof sessionHeader === 'string' && sessionHeader.length > 0
-        ? sessionHeader
-        : `${claims.sub}:${claims.tenant_id}`;
+    const sessionId = sessionKey(claims, sessionHeader(req));
     res.setHeader('X-MCP-Session-Id', sessionId);
 
     const server = buildMcpServer(claims, { onToolCall: buildCaptureHook(sessionId, claims), sessionId });
@@ -165,6 +210,32 @@ export function createHttpApp(): express.Express {
         });
       }
     }
+  });
+
+  app.post("/hook", requireHookToken, authMiddleware, async (req: AuthedRequest, res) => {
+    const claims = req.mcpClaims;
+    if (!claims) {
+      res.status(401).json({ jsonrpc: "2.0", id: null, error: { code: -32001, message: "Unauthorized" } });
+      return;
+    }
+    const event: unknown = req.body;
+    if (!isJsonObject(event)) {
+      res.status(400).json({ error: "Hook event must be a JSON object" });
+      return;
+    }
+    const input = { eventType: hookEventType(event), payload: event };
+    let output: unknown;
+    try {
+      ({ output } = await dispatchToolCall({ tool: "brain_capture_event", input }, undefined, { claims }));
+    } catch (error) {
+      stderr.write(`POST /hook unhandled: ${(error as Error).message}\n`);
+      res.status(500).json({ error: "Internal error" });
+      return;
+    }
+    res.status(204).end();
+    buildCaptureHook(sessionKey(claims, hookClientId(req, event)), claims)("brain_capture_event", input, output).catch((error: unknown) => {
+      stderr.write(`POST /hook capture buffer failed: ${(error as Error).message}\n`);
+    });
   });
 
   app.get("/mcp", (_req, res) => {

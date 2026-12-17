@@ -12,6 +12,9 @@ const continuityFixtureFiles = [
   "eval_harness/src/continuity_statement_log.test.ts",
   "eval_harness/src/continuity_time.test.ts",
   "packages/memory-core/src/index.test.ts",
+  "packages/one-brain/src/database.e2e.test.ts",
+  "packages/one-brain/src/database.test.ts",
+  "packages/one-brain/src/reembed.test.ts",
   "services/ingest-service/src/artifact-index-queue.test.ts",
   "services/ingest-service/src/connector-e2e.test.ts",
   "services/ingest-service/src/connector-sync.test.ts",
@@ -23,6 +26,7 @@ const continuityFixtureFiles = [
   "services/ingest-service/src/task-fact-revisions.integration.test.ts",
   "services/ingest-service/src/upload-continuity.integration.test.ts",
   "services/mcp-server/src/agent-revision.integration.test.ts",
+  "services/mcp-server/src/capture.test.ts",
   "services/mcp-server/src/decision-continuity-boundary.integration.test.ts",
   "services/mcp-server/src/decision-history.integration.test.ts",
   "services/mcp-server/src/event-resource-acl.integration.test.ts",
@@ -32,6 +36,7 @@ const continuityFixtureFiles = [
   "services/mcp-server/src/fact-history.acl.integration.test.ts",
   "services/mcp-server/src/handlers-state.resume.integration.test.ts",
   "services/mcp-server/src/http.access.test.ts",
+  "services/mcp-server/src/http.hook.test.ts",
   "services/mcp-server/src/index.test.ts",
   "services/mcp-server/src/ingest-text-continuity.integration.test.ts",
   "services/mcp-server/src/possible-duplicates.acl.integration.test.ts",
@@ -73,6 +78,11 @@ export default tseslint.config(
     rules: {
       "no-undef": "off"
     }
+  },
+  {
+    files: ["packages/one-brain/src/*.cjs"],
+    languageOptions: { globals: { module: "readonly", require: "readonly", process: "readonly" } },
+    rules: { "@typescript-eslint/no-require-imports": "off" }
   },
   { files: ["**/*.{ts,tsx,js,mjs}"], plugins: { continuity: { rules: { "no-direct-write": noDirectContinuityWrite } } },
     rules: { "continuity/no-direct-write": "error" } },

@@ -1,7 +1,11 @@
-import { beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { execSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { handleMcpRequest } from "./stdio.js";
+import { buildMcpServer, loadClaims } from "./mcp-server.js";
+import { ensureTestMembership } from "./test-membership.js";
 
 const claims = {
   sub: "a1",
@@ -68,5 +72,34 @@ describe("mcp stdio handler", () => {
 
     expect(result.isError).toBe(false);
     expect(result.structuredContent.packetId).toContain("pkt_");
+  });
+});
+
+describe("mcp stdio server lifetime", () => {
+  const savedEnv = { ...process.env };
+
+  afterEach(() => {
+    vi.useRealTimers();
+    process.env = { ...savedEnv };
+  });
+
+  it("still accepts a call more than an hour after it started", async () => {
+    process.env.ONE_BRAIN_MCP_SUB = "stdio-lifetime-user";
+    process.env.ONE_BRAIN_MCP_TENANT_ID = "stdio-lifetime-tenant";
+    await ensureTestMembership(loadClaims());
+
+    const server = buildMcpServer(loadClaims);
+    const client = new Client({ name: "lifetime-test", version: "0.0.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.now() + 2 * 60 * 60 * 1000);
+
+    const result = await client.callTool({ name: "brain_get_conventions", arguments: {} });
+    await client.close();
+
+    expect(JSON.stringify(result)).not.toContain("Token has expired");
+    expect(result.isError).toBeFalsy();
   });
 });

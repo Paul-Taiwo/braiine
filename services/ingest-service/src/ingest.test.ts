@@ -1,7 +1,34 @@
 import { describe, expect, it, vi } from "vitest";
-import { extractFromText, IngestExtractionError } from "./ingest.js";
+import { AGENT_SESSION_PROMPT, AGENT_SESSION_TIMEOUT_MS, EXTRACTION_PROMPT, extractFromText, IngestExtractionError } from "./ingest.js";
+
+async function systemMessageFor(format: "markdown" | "plaintext" | "transcript", agentSession?: boolean): Promise<string> {
+  const create = vi.fn<(request: { messages: { role: string; content: string }[] }) => Promise<{
+    choices: { message: { content: string } }[];
+  }>>().mockResolvedValue({ choices: [{ message: { content: JSON.stringify({ skip: true }) } }] });
+  await extractFromText("some text", format, { agentSession, createClient: () => ({ chat: { completions: { create } } }) });
+  return create.mock.calls[0]![0].messages[0]!.content;
+}
 
 describe("extractFromText", () => {
+  it("uses the agent-session prompt only when asked", async () => {
+    expect(AGENT_SESSION_PROMPT).not.toBe(EXTRACTION_PROMPT);
+    expect(await systemMessageFor("transcript", true)).toBe(AGENT_SESSION_PROMPT);
+    for (const format of ["transcript", "plaintext", "markdown"] as const) {
+      expect(await systemMessageFor(format)).toBe(EXTRACTION_PROMPT);
+    }
+  });
+
+  it("passes a request timeout for an agent session only", async () => {
+    const create = vi.fn<(request: object, options?: { timeout: number }) => Promise<{
+      choices: { message: { content: string } }[];
+    }>>().mockResolvedValue({ choices: [{ message: { content: JSON.stringify({ skip: true }) } }] });
+    const createClient = () => ({ chat: { completions: { create } } });
+    await extractFromText("some text", "transcript", { agentSession: true, createClient });
+    await extractFromText("some text", "transcript", { createClient });
+    expect(create.mock.calls[0]![1]).toEqual({ timeout: AGENT_SESSION_TIMEOUT_MS });
+    expect(create.mock.calls[1]![1]).toBeUndefined();
+  });
+
   it("extracts and normalizes LLM JSON output", async () => {
     const completionCreate = vi.fn(async () => ({
       choices: [

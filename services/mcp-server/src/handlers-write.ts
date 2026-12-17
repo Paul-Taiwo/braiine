@@ -1,4 +1,4 @@
-import { commitExtractedClaims, continuityNow, prepareExtractedClaims,
+import { commitExtractedClaims, continuityNow, prepareExtractedClaims, withRetry,
   type ExtractedClaimInput } from "@one-brain/continuity-writes";
 import { createHash, randomUUID } from "node:crypto";
 import { upsertFactForPrincipal, writeDecisionForPrincipal, writeTaskForPrincipal } from "@one-brain/continuity-writes";
@@ -282,7 +282,7 @@ export function buildWriteHandlers(
       const preparedClaims = await prepareExtractedClaims(extractedClaims, principal,
         { tenantId: safeInput.tenantId, scope: safeInput.scope }, randomUUID());
       const entityNameToId = new Map<string, string>();
-      const committedClaims = await prisma.$transaction(async (tx) => {
+      const committedClaims = await withRetry(() => prisma.$transaction(async (tx) => {
         const results = await commitExtractedClaims(preparedClaims, tx);
         for (const item of (extracted.entities ?? [])) {
         const entityId = `ent_${createHash("sha256")
@@ -327,7 +327,7 @@ export function buildWriteHandlers(
         });
         }
         return results;
-      }, { timeout: 60_000 });
+      }, { timeout: 60_000 }), "The ingest could not commit");
       decisionIds.splice(0, decisionIds.length,
         ...committedClaims.filter((claim) => claim.kind === "decision").map((claim) => claim.id));
 

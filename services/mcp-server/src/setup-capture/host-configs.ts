@@ -46,7 +46,7 @@ export function buildHostConfig({ host, hookScriptPath, credentialsPath }: Build
   }
 }
 
-const COMMON_NOTE = "OneBrain installs lifecycle hooks so the brain captures session activity automatically. The hook is a local bash script that posts events to OneBrain over HTTPS. You can revoke this any time from the OneBrain dashboard.";
+const COMMON_NOTE = "OneBrain installs lifecycle hooks so the brain captures session activity automatically. The hook is a local bash script that sends events to OneBrain in the background and never slows your work. You can revoke this any time from the OneBrain dashboard.";
 
 // Inline env-prefix so the (shared) bash hook script reads this host's
 // credentials file. Works in any POSIX shell, which is what every host's

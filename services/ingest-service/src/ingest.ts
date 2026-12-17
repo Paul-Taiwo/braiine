@@ -3,8 +3,9 @@ import { z } from "zod";
 
 const DEFAULT_INGEST_MODEL = "gpt-4o-mini";
 const MAX_COMPLETION_TOKENS = 2048;
+export const AGENT_SESSION_TIMEOUT_MS = 60_000;
 
-const EXTRACTION_PROMPT = [
+export const EXTRACTION_PROMPT = [
   "You are extracting structured memory from a document.",
   "",
   "Extract only information explicitly present in the text into four arrays:",
@@ -35,6 +36,28 @@ const EXTRACTION_PROMPT = [
   "- Extract entities only when explicitly named (files, functions, PRs, services, packages, ADRs).",
   "- Extract edges only when the text explicitly states a relationship between two named entities.",
   "- Keep entity names short and canonical (e.g. 'auth.service.ts', 'getUserById', 'PR #42')."
+].join("\n");
+
+export const AGENT_SESSION_PROMPT = [
+  "You read a transcript of a person working with an AI coding agent and decide what, if anything, a teammate must still know after the session is over. The transcript holds what the person typed (\"User:\") and the tools the agent ran with their results. The agent's replies are not in it.",
+  "",
+  "Most transcripts hold nothing to keep. Code, file contents, commands and their output are already in the repository or are gone once the session ends. Keep only knowledge that lives in people's heads:",
+  "",
+  "- decisions: a choice the person made or confirmed about how the product, the system or the team works, with the reason they gave. \"We use X because Y\", \"we will not support X\", \"it happens on Thursday at 22:00 because Y\" are decisions, not facts. The title states the choice as a full sentence. Not a decision: a step the agent took, an edit, a fix, a commit, or anything the person merely asked the agent to do.",
+  "- tasks: work that a named colleague or the team must do AFTER this session. \"Dana still has to renew the certificate before 1 March\" is a task, not a fact. The title starts with the colleague's name, then what, then by when if stated. Not a task: what the person asked the agent to do, what the agent did or is doing, or anything whose owner would be \"the user\".",
+  "- conventions: a standing rule the person stated for how the team works from now on.",
+  "- facts: other lasting knowledge about the project, its systems, its customers or its people, that the person stated or a tool result shows, and that cannot be read from the code: where something runs, where a login is kept, who owns what, a limit, a legal duty, what an investigation found, a number that was measured. Put everything about one subject into ONE fact. key: a short stable name for the subject, in lower case with dots. value: one or two full sentences that make sense on their own, with the names, numbers and dates.",
+  "",
+  "Record each thing once, in one kind only.",
+  "",
+  "Never keep: file contents or code; how the code works; paths of files that were read or edited; commands; test, lint, build or deploy output; version numbers read from output; local development settings; the state of the work (\"lint is red\", \"the deploy succeeded\", \"tests pass\"); a description of what the session is about or what the person asked for.",
+  "",
+  "If the person only asked for routine work (run tests, fix lint, format, rename, a small edit, a typo), return exactly {\"skip\": true}.",
+  "If nothing passes the rules above, return exactly {\"skip\": true}.",
+  "",
+  "Otherwise return only JSON in this shape, with empty arrays for kinds that have nothing:",
+  "{ \"facts\": [{ \"key\": string, \"value\": string, \"confidence\": number between 0 and 1 }], \"decisions\": [{ \"title\": string, \"rationale\": string }], \"tasks\": [{ \"title\": string, \"status\": \"open\" }], \"conventions\": [{ \"key\": string, \"value\": string }], \"entities\": [], \"edges\": [] }",
+  "Use only what is in the transcript. Do not add details."
 ].join("\n");
 
 const extractedResponseSchema = z.object({
@@ -100,7 +123,7 @@ type ChatCompletionClient = {
         messages: Array<{ role: "system" | "user"; content: string }>;
         max_tokens: number;
         temperature: number;
-      }) => Promise<{ choices: Array<{ message?: { content?: string | null } }> }>;
+      }, options?: { timeout: number }) => Promise<{ choices: Array<{ message?: { content?: string | null } }> }>;
     };
   };
 };
@@ -108,6 +131,7 @@ type ChatCompletionClient = {
 export type ExtractFromTextOptions = {
   model?: string;
   createClient?: () => ChatCompletionClient;
+  agentSession?: boolean;
 };
 
 export class IngestExtractionError extends Error {
@@ -275,7 +299,7 @@ export async function extractFromText(
       messages: [
         {
           role: "system",
-          content: EXTRACTION_PROMPT
+          content: options.agentSession ? AGENT_SESSION_PROMPT : EXTRACTION_PROMPT
         },
         {
           role: "user",
@@ -284,7 +308,7 @@ export async function extractFromText(
       ],
       max_tokens: MAX_COMPLETION_TOKENS,
       temperature: 0.1
-    });
+    }, options.agentSession ? { timeout: AGENT_SESSION_TIMEOUT_MS } : undefined);
     rawContent = completion.choices[0]?.message?.content ?? "";
   } catch (error) {
     throw new IngestExtractionError(

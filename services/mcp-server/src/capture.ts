@@ -1,23 +1,27 @@
 import { Redis } from "ioredis";
 import type { Claims, McpToolName } from "@one-brain/contracts";
-import { dispatchToolCall } from "./index.js";
+import { extractFromText, prisma } from "@one-brain/ingest-service";
+import { isAccessSessionActive } from "@one-brain/db";
+import { buildDefaultRegistry, buildWriteHandlers, dispatchToolCall, type ToolRegistry } from "./index.js";
+import { extractionAvailable } from "./availability.js";
+import { hookTokenIdOf } from "./hook-auth/index.js";
+import { classify, compactPair, extractionKind, hasPrompt, isHookPair, isOwnToolEvent, serialize, truncate } from "./capture-transcript.js";
+
+export { CAPTURE_MAX_STORED_PAIR_CHARS } from "./capture-transcript.js";
 
 export const CAPTURE_WINDOW_SIZE = Number(process.env.ONE_BRAIN_CAPTURE_WINDOW_SIZE ?? "10");
+export const CAPTURE_MAX_BUFFERED_PAIRS = 200;
+export const CAPTURE_MAX_SESSIONS_PER_USER = 50;
+export const CAPTURE_INACTIVITY_TTL_SEC = 30 * 60;
+export const CAPTURE_IDLE_FLUSH_MS = Number(process.env.ONE_BRAIN_CAPTURE_IDLE_FLUSH_MS ?? "300000");
 const CAPTURE_MAX_TOKENS = Number(process.env.ONE_BRAIN_CAPTURE_MAX_TOKENS ?? "4000");
-const CAPTURE_INACTIVITY_TTL_SEC = 30 * 60;
-
-/**
- * Minimum gap between flushes per session. Prevents bursty agents (chains of
- * tool calls within a few seconds) from forcing the LLM extraction to run
- * once per call. Pulled from the `remember` plugin's tested defaults.
- */
+const CAPTURE_SWEEP_INTERVAL_MS = Number(process.env.ONE_BRAIN_CAPTURE_SWEEP_INTERVAL_MS ?? "30000");
 const CAPTURE_COOLDOWN_MS = Number(process.env.ONE_BRAIN_CAPTURE_COOLDOWN_MS ?? "120000");
-
-/**
- * A flush is skipped if the buffer doesn't contain at least this many
- * distinct tool kinds. A burst of identical reads isn't worth ingesting.
- */
+const CAPTURE_MAX_FLUSHES_PER_USER = Number(process.env.ONE_BRAIN_CAPTURE_MAX_FLUSHES_PER_USER ?? "4");
 const CAPTURE_MIN_DISTINCT_TOOLS = Number(process.env.ONE_BRAIN_CAPTURE_MIN_TOOLS ?? "2");
+const FLUSH_CLAIMS_TTL_SEC = 60;
+const EXTRACTION_SCOPE = "brain.write";
+const CAPTURE_SCOPES = [EXTRACTION_SCOPE, "brain.capture"];
 
 export type CapturedPair = {
   tool: string;
@@ -25,21 +29,24 @@ export type CapturedPair = {
   output: unknown;
   ts: number;
   activatedSkill?: string;
+  rendered?: string;
 };
+
+export type FlushResult = "flushed" | "empty" | "blocked";
+
+type SessionRecord = { claims: Claims; lastEventAt: number; flushedSinceLastEvent: boolean; pendingFlushes: number };
 
 const REDIS_URL = process.env.REDIS_URL;
 const _redis: Redis | null = REDIS_URL ? new Redis(REDIS_URL, { lazyConnect: true }) : null;
 const _memoryPairs = new Map<string, CapturedPair[]>();
+const _sessions = new Map<string, SessionRecord>();
+const _lastFlushAt = new Map<string, number>();
+const _personFlushes = new Map<string, number[]>();
+const _personChains = new Map<string, Promise<boolean>>();
+let _sweepTimer: NodeJS.Timeout | undefined;
 
 const _activeSkill = new Map<string, { folderId: string; name: string; activatedAt: number }>();
 const ACTIVE_SKILL_TTL_MS = 4 * 60 * 60 * 1000;
-
-/**
- * Per-session timestamp of the last successful flush. Used to enforce the
- * cooldown gate. In-memory only — losing this on restart simply means the
- * first flush after restart can fire eagerly, which is fine.
- */
-const _lastFlushAt = new Map<string, number>();
 
 export function setActiveSkill(sessionId: string, skill: { folderId: string; name: string }): void {
   _activeSkill.set(sessionId, { ...skill, activatedAt: Date.now() });
@@ -61,15 +68,18 @@ function key(sessionId: string): string {
   return `mcp:capture:${sessionId}`;
 }
 
-export async function appendPair(sessionId: string, pair: CapturedPair): Promise<number> {
+export async function appendPair(sessionId: string, rawPair: CapturedPair): Promise<number> {
+  const pair = compactPair(rawPair);
   if (_redis) {
     const k = key(sessionId);
     await _redis.rpush(k, JSON.stringify(pair));
+    await _redis.ltrim(k, -CAPTURE_MAX_BUFFERED_PAIRS, -1);
     await _redis.expire(k, CAPTURE_INACTIVITY_TTL_SEC);
     return _redis.llen(k);
   }
   const list = _memoryPairs.get(sessionId) ?? [];
   list.push(pair);
+  if (list.length > CAPTURE_MAX_BUFFERED_PAIRS) list.shift();
   _memoryPairs.set(sessionId, list);
   return list.length;
 }
@@ -77,80 +87,215 @@ export async function appendPair(sessionId: string, pair: CapturedPair): Promise
 export async function drainPairs(sessionId: string): Promise<CapturedPair[]> {
   if (_redis) {
     const k = key(sessionId);
-    const raw = await _redis.lrange(k, 0, -1);
-    if (raw.length === 0) return [];
-    await _redis.del(k);
-    return raw.map((r) => JSON.parse(r) as CapturedPair);
+    const results = await _redis.multi().lrange(k, 0, -1).del(k).exec();
+    const [error, raw] = results?.[0] ?? [null, []];
+    if (error) throw error;
+    return Array.isArray(raw) ? raw.map((r) => JSON.parse(String(r)) as CapturedPair) : [];
   }
   const list = _memoryPairs.get(sessionId) ?? [];
   _memoryPairs.delete(sessionId);
   return list;
 }
 
-function estimateTokens(text: string): number {
-  return Math.ceil(text.length / 4);
+function personKey(claims: Claims): string {
+  return `${claims.sub}:${claims.tenant_id}`;
 }
 
-function serialize(pairs: CapturedPair[]): string {
-  return pairs
-    .map((p) => {
-      const header = p.activatedSkill ? `Tool: ${p.tool} (under skill: ${p.activatedSkill})` : `Tool: ${p.tool}`;
-      return `${header}\nInput: ${JSON.stringify(p.input)}\nOutput: ${JSON.stringify(p.output)}`;
-    })
-    .join("\n\n---\n\n");
+function reserveFlush(person: string, now: number): boolean {
+  const recent = (_personFlushes.get(person) ?? []).filter((at) => now - at < CAPTURE_COOLDOWN_MS);
+  if (recent.length >= CAPTURE_MAX_FLUSHES_PER_USER) {
+    _personFlushes.set(person, recent);
+    return false;
+  }
+  _personFlushes.set(person, [...recent, now]);
+  return true;
 }
 
-function truncate(pairs: CapturedPair[], maxTokens: number): CapturedPair[] {
-  let remaining = [...pairs];
-  while (remaining.length > 1 && estimateTokens(serialize(remaining)) > maxTokens) {
-    remaining = remaining.slice(1);
-  }
-  return remaining;
+function releaseFlush(person: string, now: number): void {
+  const remaining = [...(_personFlushes.get(person) ?? [])];
+  const index = remaining.indexOf(now);
+  if (index !== -1) remaining.splice(index, 1);
+  if (remaining.length === 0) _personFlushes.delete(person);
+  else _personFlushes.set(person, remaining);
 }
 
-export async function flushSession(sessionId: string, claims: Claims): Promise<void> {
-  const lastFlush = _lastFlushAt.get(sessionId) ?? 0;
-  if (Date.now() - lastFlush < CAPTURE_COOLDOWN_MS) {
-    // Still in cooldown — leave the buffer; a later trigger will flush it.
-    return;
+async function runInPersonChain(person: string, task: () => Promise<void>): Promise<boolean> {
+  const next = (_personChains.get(person) ?? Promise.resolve(true)).then(async () => {
+    try {
+      await task();
+      return true;
+    } catch (err) {
+      process.stderr.write(`[mcp-server] capture flush failed for ${person}: ${String(err)}\n`);
+      return false;
+    }
+  });
+  _personChains.set(person, next);
+  const ok = await next;
+  if (_personChains.get(person) === next) _personChains.delete(person);
+  return ok;
+}
+
+async function extractAgentSession(content: string, format: "markdown" | "plaintext" | "transcript") {
+  return { ...(await extractFromText(content, format, { agentSession: true })), entities: [], edges: [] };
+}
+
+function flushRegistry(claims: Claims): ToolRegistry {
+  return { ...buildDefaultRegistry(claims), ...buildWriteHandlers(claims, { extract: extractAgentSession }) } as ToolRegistry;
+}
+
+function flushClaims(claims: Claims): Claims {
+  return {
+    ...claims,
+    scopes: [...new Set([...claims.scopes, EXTRACTION_SCOPE])],
+    exp: Math.floor(Date.now() / 1000) + FLUSH_CLAIMS_TTL_SEC
+  };
+}
+
+async function stillHasAccess(claims: Claims): Promise<boolean> {
+  const membership = await prisma.userTenantMembership.findUnique({
+    where: { userId_tenantId: { userId: claims.sub, tenantId: claims.tenant_id } },
+    select: { userId: true }
+  });
+  if (!membership) return false;
+  if (claims.session_id && !(await isAccessSessionActive(prisma, claims.sub, claims.session_id))) return false;
+  const tokenId = hookTokenIdOf(claims);
+  if (tokenId === null) return true;
+  const token = await prisma.hookToken.findFirst({ where: { id: tokenId, userId: claims.sub, revokedAt: null }, select: { id: true } });
+  return token !== null;
+}
+
+export async function flushSession(
+  sessionId: string,
+  claims: Claims,
+  now = Date.now(),
+  options: { ignoreCooldown?: boolean } = {}
+): Promise<FlushResult> {
+  const previousFlushAt = _lastFlushAt.get(sessionId);
+  if (!options.ignoreCooldown && now - (previousFlushAt ?? 0) < CAPTURE_COOLDOWN_MS) return "blocked";
+  const person = personKey(claims);
+  if (!reserveFlush(person, now)) return "blocked";
+
+  _lastFlushAt.set(sessionId, now);
+  const record = _sessions.get(sessionId);
+  if (record) {
+    record.flushedSinceLastEvent = true;
+    record.pendingFlushes += 1;
   }
 
-  const pairs = await drainPairs(sessionId);
-  if (pairs.length === 0) return;
+  const giveBackSlot = () => {
+    releaseFlush(person, now);
+    if (previousFlushAt === undefined) _lastFlushAt.delete(sessionId);
+    else _lastFlushAt.set(sessionId, previousFlushAt);
+  };
 
-  const distinctTools = new Set(pairs.map((p) => p.tool)).size;
-  if (distinctTools < CAPTURE_MIN_DISTINCT_TOOLS) {
-    // Buffer is mostly repeats of one tool — not worth running extraction on.
-    // Drop the pairs (already drained above) so we don't pile up identical
-    // calls indefinitely. Real session activity will refill quickly.
-    return;
+  let result: FlushResult | undefined;
+  const ok = await runInPersonChain(person, async () => {
+    const pairs = await drainPairs(sessionId);
+    const worthExtracting = new Set(pairs.map(extractionKind)).size >= CAPTURE_MIN_DISTINCT_TOOLS || hasPrompt(pairs);
+    const content = worthExtracting ? serialize(truncate(pairs, CAPTURE_MAX_TOKENS)) : "";
+    if (!content.trim()) {
+      giveBackSlot();
+      result = "empty";
+      return;
+    }
+    if (!(await stillHasAccess(claims))) {
+      giveBackSlot();
+      result = "blocked";
+      process.stderr.write(`[mcp-server] capture flush blocked for ${sessionId}: access withdrawn\n`);
+      return;
+    }
+    const dispatchClaims = flushClaims(claims);
+    try {
+      await dispatchToolCall(
+        {
+          tool: "brain_ingest_text",
+          input: {
+            tenantId: claims.tenant_id,
+            actorId: claims.sub,
+            content,
+            format: pairs.every(isHookPair) ? "transcript" : "plaintext",
+            sourceRef: "mcp://session-capture",
+            scope: { scopeType: "individual", scopeId: claims.sub, projectId: claims.sub },
+            meta: { source: "session-captured", sessionId }
+          }
+        },
+        flushRegistry(dispatchClaims),
+        { claims: dispatchClaims }
+      );
+    } catch (err) {
+      process.stderr.write(`[mcp-server] capture flush failed for ${sessionId}: ${String(err)}\n`);
+    }
+    result = "flushed";
+  });
+  if (record) record.pendingFlushes -= 1;
+  if (!ok) {
+    giveBackSlot();
+    if (record) record.flushedSinceLastEvent = false;
   }
+  return result ?? "blocked";
+}
 
-  const content = serialize(truncate(pairs, CAPTURE_MAX_TOKENS));
-  if (!content.trim()) return;
+function forgetSession(sessionId: string): void {
+  if (!_memoryPairs.get(sessionId)?.length) _memoryPairs.delete(sessionId);
+  _sessions.delete(sessionId);
+  _lastFlushAt.delete(sessionId);
+}
 
-  _lastFlushAt.set(sessionId, Date.now());
-
-  try {
-    await dispatchToolCall(
-      {
-        tool: "brain_ingest_text",
-        input: {
-          tenantId: claims.tenant_id,
-          actorId: claims.sub,
-          content,
-          format: "plaintext",
-          sourceRef: "mcp://session-capture",
-          scope: { scopeType: "individual", scopeId: claims.sub, projectId: claims.sub },
-          meta: { source: "session-captured", sessionId }
-        }
-      },
-      undefined,
-      { claims }
-    );
-  } catch (err) {
-    process.stderr.write(`[mcp-server] capture flush failed for ${sessionId}: ${String(err)}\n`);
+export function sweepCaptureSessions(now = Date.now()): Promise<{ flushed: number; forgotten: number }> {
+  let flushed = 0;
+  let forgotten = 0;
+  const settling: Promise<void>[] = [];
+  for (const [sessionId, record] of [..._sessions]) {
+    if (record.pendingFlushes > 0) continue;
+    const quietMs = now - record.lastEventAt;
+    if (quietMs >= CAPTURE_INACTIVITY_TTL_SEC * 1000) {
+      if (record.flushedSinceLastEvent) {
+        forgetSession(sessionId);
+        forgotten += 1;
+        continue;
+      }
+      const lastEventAt = record.lastEventAt;
+      settling.push(flushSession(sessionId, record.claims, now, { ignoreCooldown: true }).then((result) => {
+        if (result === "flushed") flushed += 1;
+        const unchanged = _sessions.get(sessionId) === record && record.lastEventAt === lastEventAt && record.pendingFlushes === 0;
+        if (result === "blocked" || !unchanged) return;
+        forgetSession(sessionId);
+        forgotten += 1;
+      }));
+    } else if (quietMs >= CAPTURE_IDLE_FLUSH_MS && !record.flushedSinceLastEvent) {
+      settling.push(flushSession(sessionId, record.claims, now).then((result) => {
+        if (result === "flushed") flushed += 1;
+      }));
+    }
   }
+  for (const [person, flushes] of [..._personFlushes]) {
+    const recent = flushes.filter((at) => now - at < CAPTURE_COOLDOWN_MS);
+    if (recent.length === 0) _personFlushes.delete(person);
+    else _personFlushes.set(person, recent);
+  }
+  return Promise.all(settling).then(() => ({ flushed, forgotten }));
+}
+
+export function resetCaptureStateForTests(): void {
+  _memoryPairs.clear();
+  _sessions.clear();
+  _lastFlushAt.clear();
+  _personFlushes.clear();
+  _personChains.clear();
+}
+
+function ensureSweepTimer(): void {
+  if (_sweepTimer) return;
+  _sweepTimer = setInterval(() => {
+    sweepCaptureSessions().catch((err: unknown) => {
+      process.stderr.write(`[mcp-server] capture sweep failed: ${String(err)}\n`);
+    });
+  }, CAPTURE_SWEEP_INTERVAL_MS);
+  _sweepTimer.unref();
+}
+
+function liveSessionCount(person: string): number {
+  return [..._sessions.values()].filter((record) => personKey(record.claims) === person).length;
 }
 
 export function buildCaptureHook(
@@ -158,11 +303,25 @@ export function buildCaptureHook(
   claims: Claims
 ): (tool: string, input: unknown, output: unknown) => Promise<void> {
   return async (tool, input, output) => {
+    if (!claims.scopes.some((scope) => CAPTURE_SCOPES.includes(scope))) return;
+    if (!extractionAvailable()) return;
     if (SKIP_TOOLS.has(tool as McpToolName)) return;
-    const active = getActiveSkill(sessionId);
     const pair: CapturedPair = { tool, input, output, ts: Date.now() };
+    if (isOwnToolEvent(pair)) return;
+    const kind = classify(pair).kind;
+    if (kind === "turnEnd") {
+      void flushSession(sessionId, claims);
+      return;
+    }
+    if (kind === "toolStart" || kind === "sessionStart") return;
+    if (!_sessions.has(sessionId) && liveSessionCount(personKey(claims)) >= CAPTURE_MAX_SESSIONS_PER_USER) return;
+    const active = getActiveSkill(sessionId);
     if (active) pair.activatedSkill = active.name;
     const count = await appendPair(sessionId, pair);
+    const record = _sessions.get(sessionId);
+    if (record) Object.assign(record, { claims, lastEventAt: pair.ts, flushedSinceLastEvent: false });
+    else _sessions.set(sessionId, { claims, lastEventAt: pair.ts, flushedSinceLastEvent: false, pendingFlushes: 0 });
+    ensureSweepTimer();
     if (count >= CAPTURE_WINDOW_SIZE) {
       void flushSession(sessionId, claims);
     }

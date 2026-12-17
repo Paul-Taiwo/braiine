@@ -12,7 +12,7 @@ export {
 } from "./db.js";
 
 export { enqueueConsolidation, getProjectionFreshnessLagMs, getProjectionQueueStats, processConsolidationQueue } from "./consolidator.js";
-export { extractFromText, type ExtractedItemSets } from "./ingest.js";
+export { AGENT_SESSION_PROMPT, EXTRACTION_PROMPT, extractFromText, type ExtractedItemSets } from "./ingest.js";
 export {
   artifactMetadata,
   queueLegacyArtifactStorageCleanup,

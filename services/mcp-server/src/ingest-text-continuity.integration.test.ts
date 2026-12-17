@@ -5,7 +5,7 @@ import { IngestTextOutputSchema } from "@one-brain/contracts";
 import { beforeAll, describe, expect, it } from "vitest";
 import { prisma } from "@one-brain/ingest-service";
 import { commit, commitConventionLifecycle, commitRecordDelete, commitRecordLifecycle,
-  commitTransfer, prepare, prepareConventionLifecycle, prepareRecordDelete,
+  commitTransfer, drainVectorOutbox, prepare, prepareConventionLifecycle, prepareRecordDelete,
   prepareRecordLifecycle, prepareTransfer, writeDecisionForPrincipal } from "@one-brain/continuity-writes";
 import { buildWriteHandlers } from "./handlers-write.js";
 import { dispatchToolCall, type ToolRegistry } from "./index.js";
@@ -14,6 +14,31 @@ beforeAll(() => {
   const rootDir = fileURLToPath(new URL("../../../", import.meta.url));
   execSync("bash scripts/migrate_up.sh", { cwd: rootDir, stdio: "inherit", env: { ...process.env } });
 }, 30_000);
+
+async function holdFactRow(tenantId: string, id: string) {
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  let ready!: (pid: number) => void;
+  const pidReady = new Promise<number>((resolve) => { ready = resolve; });
+  const done = prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM facts WHERE tenant_id = ${tenantId} AND id = ${id} FOR UPDATE`;
+    const [row] = await tx.$queryRaw<Array<{ pid: number }>>`SELECT pg_backend_pid() AS pid`;
+    ready(row!.pid);
+    await released;
+  }, { timeout: 30_000 });
+  const pid = await Promise.race([pidReady, done.then(() => { throw new Error("The lock holder ended early"); })]);
+  return { pid, release, done };
+}
+
+async function waitForBlockedBy(pid: number): Promise<number> {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    const [waiter] = await prisma.$queryRaw<Array<{ pid: number }>>`
+      SELECT pid FROM pg_stat_activity WHERE ${pid}::int = ANY(pg_blocking_pids(pid))`;
+    if (waiter) return waiter.pid;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  throw new Error("Nothing waited on the held lock");
+}
 
 describe("extracted text continuity boundary", () => {
   it("reapplies an earlier text ingest after another ingest changes its convention", async () => {
@@ -453,6 +478,75 @@ describe("extracted text continuity boundary", () => {
       await prisma.convention.deleteMany({ where: { tenantId } });
       await prisma.userTenantMembership.deleteMany({ where: { tenantId } });
       await prisma.user.deleteMany({ where: { id: actorId } });
+    }
+  }, 30_000);
+
+  it("brain_ingest_text finishes when a vector job deadlocks with it", async () => {
+    const suffix = randomUUID().replaceAll("-", "");
+    const tenantId = `ingest-deadlock-${suffix}`;
+    const actorId = `owner-${suffix}`;
+    const scope = { scopeType: "org" as const, scopeId: tenantId };
+    const value = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu";
+    const factId = (key: string) => `ing_fact_${createHash("sha256")
+      .update(`${tenantId}:org:${tenantId}:${key}`).digest("hex").slice(0, 16)}`;
+    const now = Math.floor(Date.now() / 1000);
+    const claims = { sub: actorId, tenant_id: tenantId, roles: ["owner"],
+      scopes: ["brain.read", "brain.write"], iat: now, exp: now + 3600, jti: suffix };
+    let extracted: { facts: Array<{ key: string; value: string; confidence: number }>;
+      entities: Array<{ type: "service"; name: string; attrs: Record<string, unknown> }>;
+      edges: Array<{ from: string; to: string; kind: string }> } = { facts: [], entities: [], edges: [] };
+    const handlers = buildWriteHandlers(claims, { extract: async () => ({
+      ...extracted, decisions: [], tasks: [], conventions: [] }) });
+    const ingest = (next: typeof extracted) => {
+      extracted = next;
+      return dispatchToolCall({ tool: "brain_ingest_text", input: {
+        tenantId, actorId, scope, content: "Billing notes", format: "plaintext"
+      } }, handlers as ToolRegistry, { claims });
+    };
+    await prisma.tenant.create({ data: { id: tenantId, name: tenantId } });
+    await prisma.user.create({ data: { id: actorId, email: `${actorId}@test.local` } });
+    await prisma.userTenantMembership.create({ data: { tenantId, userId: actorId, role: "owner" } });
+    try {
+      await ingest({ facts: [{ key: "billing.alpha", value, confidence: 0.9 }], entities: [], edges: [] });
+      await drainVectorOutbox({ tenantId });
+      await ingest({ facts: [{ key: "billing.beta", value, confidence: 0.9 }], entities: [], edges: [] });
+      const holder = await holdFactRow(tenantId, factId("billing.beta"));
+      const drain = drainVectorOutbox({ tenantId, maxJobs: 1 });
+      const jobPid = await waitForBlockedBy(holder.pid);
+      const write = ingest({
+        facts: [{ key: "billing.alpha", value: "rewritten", confidence: 0.9 },
+          { key: "billing.beta", value, confidence: 0.9 }],
+        entities: [{ type: "service", name: "billing-api", attrs: {} },
+          { type: "service", name: "ledger", attrs: {} }],
+        edges: [{ from: "billing-api", to: "ledger", kind: "calls" }]
+      });
+      await waitForBlockedBy(jobPid);
+      holder.release();
+      await holder.done;
+      const [written, drained] = await Promise.allSettled([write, drain]);
+      expect(drained).toEqual({ status: "fulfilled", value: { processed: 1, failed: 0 } });
+      expect(written).toMatchObject({ status: "fulfilled" });
+      expect(await prisma.fact.findMany({ where: { tenantId }, orderBy: { key: "asc" },
+        select: { key: true, valueJson: true } })).toEqual([
+        { key: "billing.alpha", valueJson: { value: "rewritten" } },
+        { key: "billing.beta", valueJson: { value } }
+      ]);
+      expect(await prisma.entity.count({ where: { tenantId } })).toBe(2);
+      expect(await prisma.entityEdge.count({ where: { tenantId } })).toBe(1);
+      expect(await prisma.vectorRecord.count({ where: { tenantId, sourceTable: "facts",
+        sourceId: factId("billing.beta") } })).toBe(1);
+    } finally {
+      await prisma.packetTrace.deleteMany({ where: { tenantId } });
+      await prisma.entityEdge.deleteMany({ where: { tenantId } });
+      await prisma.entity.deleteMany({ where: { tenantId } });
+      await prisma.vectorRecord.deleteMany({ where: { tenantId } });
+      await prisma.fact.deleteMany({ where: { tenantId } });
+      await prisma.convention.deleteMany({ where: { tenantId } });
+      await prisma.eventLog.deleteMany({ where: { tenantId } });
+      await prisma.workingStateRevision.deleteMany({ where: { tenantId } });
+      await prisma.workingState.deleteMany({ where: { tenantId } });
+      await prisma.tenant.delete({ where: { id: tenantId } });
+      await prisma.user.delete({ where: { id: actorId } });
     }
   }, 30_000);
 });
