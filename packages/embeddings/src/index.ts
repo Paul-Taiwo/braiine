@@ -1,3 +1,6 @@
+import { createRequire } from "node:module";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import OpenAI from "openai";
 
 export const DEFAULT_EMBEDDING_DIM = 1536;
@@ -37,27 +40,92 @@ export function deterministicEmbedding(text: string, dim = DEFAULT_EMBEDDING_DIM
   return vector.map((value) => Number((value / norm).toFixed(6)));
 }
 
-export type EmbeddingProvider = "deterministic" | "openai";
+export const DEFAULT_LOCAL_EMBEDDING_MODEL = "Xenova/all-MiniLM-L6-v2";
+
+export type EmbeddingProvider = "deterministic" | "openai" | "local";
 
 export type EmbeddingConfig = {
   provider: EmbeddingProvider;
   openaiApiKey?: string;
   openaiBaseUrl?: string;
   openaiModel: string;
+  localModel: string;
+  localRuntimeDir?: string;
+  localModelDir?: string;
   dim: number;
 };
 
 export function loadEmbeddingConfig(): EmbeddingConfig {
   const providerRaw = (process.env.EMBEDDING_PROVIDER ?? "deterministic").toLowerCase();
-  const provider: EmbeddingProvider = providerRaw === "openai" ? "openai" : "deterministic";
+  const provider: EmbeddingProvider =
+    providerRaw === "openai" ? "openai" : providerRaw === "local" ? "local" : "deterministic";
 
   return {
     provider,
     openaiApiKey: process.env.OPENAI_API_KEY,
     openaiBaseUrl: process.env.OPENAI_BASE_URL,
     openaiModel: process.env.OPENAI_EMBEDDING_MODEL ?? "text-embedding-3-small",
+    localModel: process.env.LOCAL_EMBEDDING_MODEL ?? DEFAULT_LOCAL_EMBEDDING_MODEL,
+    localRuntimeDir: process.env.ONE_BRAIN_EMBED_RUNTIME,
+    localModelDir: process.env.ONE_BRAIN_EMBED_MODELS,
     dim: Number(process.env.EMBEDDING_DIM ?? String(DEFAULT_EMBEDDING_DIM))
   };
+}
+
+const LOCAL_RUNTIME_MISSING = "EMBEDDING_PROVIDER=local but the embedding runtime is not installed";
+
+type LocalExtractor = (
+  texts: string[],
+  options: { pooling: "mean"; normalize: true }
+) => Promise<{ tolist: () => number[][] }>;
+
+type LocalTransformers = {
+  env: { cacheDir?: string };
+  pipeline: (task: "feature-extraction", model: string, options: { dtype: "q8" }) => Promise<LocalExtractor>;
+};
+
+const localExtractors = new Map<string, Promise<LocalExtractor>>();
+
+async function loadLocalExtractor(config: EmbeddingConfig): Promise<LocalExtractor> {
+  const runtimeDir = config.localRuntimeDir;
+  if (!runtimeDir) throw new Error(LOCAL_RUNTIME_MISSING);
+  const key = JSON.stringify([runtimeDir, config.localModelDir ?? null, config.localModel]);
+  const cached = localExtractors.get(key);
+  if (cached) return cached;
+  const extractor = (async () => {
+    let transformers: LocalTransformers;
+    try {
+      const resolved = createRequire(join(runtimeDir, "package.json")).resolve("@huggingface/transformers");
+      const loaded = (await import(pathToFileURL(resolved).href)) as LocalTransformers & { default?: LocalTransformers };
+      transformers = loaded.env ? loaded : (loaded.default ?? loaded);
+    } catch (error) {
+      throw new Error(LOCAL_RUNTIME_MISSING, { cause: error });
+    }
+    if (config.localModelDir) transformers.env.cacheDir = config.localModelDir;
+    return transformers.pipeline("feature-extraction", config.localModel, { dtype: "q8" });
+  })();
+  localExtractors.set(key, extractor);
+  try {
+    return await extractor;
+  } catch (error) {
+    localExtractors.delete(key);
+    throw error;
+  }
+}
+
+async function embedLocal(texts: string[], config: EmbeddingConfig): Promise<number[][]> {
+  const extractor = await loadLocalExtractor(config);
+  const output = await extractor(texts, { pooling: "mean", normalize: true });
+  const vectors = output.tolist();
+  if (vectors.length !== texts.length) {
+    throw new Error(`Local model returned ${vectors.length} vectors for ${texts.length} texts (model=${config.localModel})`);
+  }
+  return vectors.map((vector) => {
+    if (vector.length > config.dim) {
+      throw new Error(`Local vector dim ${vector.length} > configured ${config.dim} (model=${config.localModel})`);
+    }
+    return vector.concat(new Array<number>(config.dim - vector.length).fill(0));
+  });
 }
 
 export function createOpenAIClient(apiKey: string, baseURL?: string): OpenAI {
@@ -69,6 +137,9 @@ export async function embedText(
   config: EmbeddingConfig = loadEmbeddingConfig(),
   createClient: (apiKey: string, baseURL?: string) => { embeddings: { create: (input: { model: string; input: string; dimensions?: number }) => Promise<{ data: Array<{ embedding: number[] }> }> } } = createOpenAIClient
 ): Promise<number[]> {
+  if (config.provider === "local") {
+    return (await embedLocal([text], config))[0]!;
+  }
   if (config.provider !== "openai") {
     return deterministicEmbedding(text, config.dim);
   }
@@ -106,6 +177,7 @@ export async function embedTexts(
   }) => Promise<{ data: Array<{ index: number; embedding: number[] }> }> } } = createOpenAIClient
 ): Promise<number[][]> {
   if (texts.length === 0) return [];
+  if (config.provider === "local") return embedLocal(texts, config);
   if (config.provider !== "openai") return texts.map((text) => deterministicEmbedding(text, config.dim));
   if (!config.openaiApiKey) {
     throw new Error("EMBEDDING_PROVIDER=openai but OPENAI_API_KEY is unset");
@@ -137,7 +209,7 @@ export async function embedQueryText(
   now: () => number = Date.now
 ): Promise<number[]> {
   const normalized = text.trim().replace(/\s+/g, " ").toLowerCase();
-  const key = JSON.stringify([config.provider, config.openaiModel, config.dim,
+  const key = JSON.stringify([config.provider, config.openaiModel, config.localModel, config.dim,
     config.openaiBaseUrl ?? null, normalized]);
   const cached = queryCache.get(key);
   if (cached && cached.expiresAt > now()) {

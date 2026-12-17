@@ -7,9 +7,10 @@ if (!process.env.DATABASE_URL) {
 // Singleton pattern — prevents exhausting connection pools in dev with hot reload.
 const globalForPrisma = global as typeof global & { prisma?: PrismaClient };
 
-const isMcpStdioProcess = process.argv.some((arg) => arg.includes("mcp-server/src/stdio"));
+const isQuietProcess =
+  process.env.DATABASE_QUIET === "1" || process.argv.some((arg) => arg.includes("mcp-server/src/stdio"));
 
-const prismaLogConfig: Prisma.LogLevel[] = isMcpStdioProcess
+const prismaLogConfig: Prisma.LogLevel[] = isQuietProcess
   ? []
   : process.env.DATABASE_DEBUG === "1"
     ? ["query", "error", "warn"]
