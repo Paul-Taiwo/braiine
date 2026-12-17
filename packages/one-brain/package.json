@@ -1,0 +1,39 @@
+{
+  "name": "one-brain",
+  "version": "0.1.0",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Paul-Taiwo/one_brain.git",
+    "directory": "packages/one-brain"
+  },
+  "type": "commonjs",
+  "bin": {
+    "one-brain": "dist/cli.cjs"
+  },
+  "files": [
+    "dist",
+    "postinstall.mjs",
+    "prisma",
+    "runtime"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "prepack": "node build.mjs",
+    "postinstall": "node postinstall.mjs",
+    "lint": "eslint src build.mjs postinstall.mjs --ext .ts,.mjs,.cjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run --passWithNoTests"
+  },
+  "devDependencies": {
+    "@one-brain/continuity-writes": "workspace:*",
+    "@one-brain/db": "workspace:*",
+    "@one-brain/embeddings": "workspace:*",
+    "@one-brain/mcp-server": "workspace:*",
+    "@types/proper-lockfile": "4.1.4",
+    "proper-lockfile": "4.1.2"
+  }
+}
