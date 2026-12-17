@@ -115,6 +115,77 @@ AI agents lose context when sessions end. One Brain solves this by giving agents
 - **Fact linking**: Rich graph with `supersedes`, `extends`, `derives` relationships
 - **Category tagging**: Free-form domain categorization
 
+## Run it on your own computer
+
+```bash
+npx one-brain
+```
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Paul-Taiwo/one_brain/main/install.sh | sh
+```
+
+You need Node 22. It runs on macOS and Linux. Windows is not supported yet.
+
+Connect Claude Code:
+
+```bash
+claude mcp add one-brain -- npx -y one-brain mcp
+```
+
+Connect other agents with this config:
+
+```json
+{
+  "mcpServers": {
+    "one-brain": {
+      "command": "npx",
+      "args": ["-y", "one-brain", "mcp"]
+    }
+  }
+}
+```
+
+You pick a search mode at setup. These numbers come from a simulated workspace of 800 records, 120 searches that reuse a record's words and 160 that use different words.
+
+| Mode | Same words, right record first | Different words, right record in top 10 |
+|------|-------------------------------|-----------------------------------------|
+| Text | 116 of 120 | 12 of 160 |
+| By meaning, built-in model | 115 of 120 | 80 of 160 |
+| By meaning, OpenAI key | 117 of 120 | 112 of 160 |
+
+Every mode downloads the database program (pg0, from GitHub) and a Prisma runtime (from npm and Prisma's binaries host) when it is installed, or on first run. Text needs no model. The built-in mode also installs a runtime of about 390 MB from npm and a 23 MB model from Hugging Face. The model runs on your machine. The OpenAI mode sends the text of records and searches to OpenAI.
+
+After your agent sets up auto-capture, hooks send what happens in a session to the local server on your computer. With an OpenAI key and a yes at setup, One Brain turns sessions into decisions, facts and tasks.
+
+Nothing leaves your machine by default. With an OpenAI key, record text goes to OpenAI for embeddings. If extraction is on, prompts, tool inputs and tool results go to OpenAI too.
+
+| Command | What it does |
+|---------|--------------|
+| `one-brain` | Set up if needed, start everything, then show status and how to connect an agent. |
+| `one-brain setup` | Change your email, search mode and extraction settings. |
+| `one-brain status` | Show what is running and how many records you have. |
+| `one-brain stop` | Stop the local server and the database. |
+
+### What it puts on your computer
+
+- A folder at `~/.one-brain`. Set `ONE_BRAIN_HOME` to put it somewhere else. It takes about 300 MB in text mode and about 700 MB with the built-in model (measured on macOS arm64, 2026-12-17).
+- Hook files in `~/.config/onebrain`, once your agent sets up auto-capture.
+- A database and a small local server. They keep running in the background until you run `one-brain stop`.
+
+The first run needs the network and takes about a minute. Auto-capture needs `bash` and `curl`.
+
+### Remove it
+
+1. Run `one-brain stop`.
+2. Delete `~/.one-brain`. This deletes your records.
+3. Remove the hook entries your agent added to its settings. Then delete `~/.config/onebrain`, unless you also use hosted One Brain on this computer. Its hook files live there too.
+4. Run `npm uninstall -g one-brain`.
+
+It is free to run on your own computer or your own server.
+
+To host it yourself instead, follow the steps below.
+
 ## Quick Start
 
 ### Prerequisites
@@ -437,6 +508,8 @@ See `docs/planning/V2_IMPLEMENTATION_ROADMAP.md` for details.
 ## Contributing
 
 Contributions are welcome! Please see [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
+
+Maintainers: run `node build.mjs` in `packages/one-brain` before `npm pack` or `npm publish`. npm skips the `prepack` build when install scripts are turned off.
 
 ## Security
 
