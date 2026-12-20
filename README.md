@@ -15,6 +15,8 @@ AI agents lose context when sessions end. One Brain solves this by giving agents
 - **LLM-powered ingestion** that extracts facts, decisions, and tasks from unstructured text
 - **Release-gated evaluation harness** ensuring retrieval quality before deployment
 - **Artifact storage** for skills, documents, and agent-specific data
+- **Auto-capture** that records what happens in an agent session through the agent's own hooks
+- **One command on your own computer**, with no account. See [Run it on your own computer](#run-it-on-your-own-computer)
 
 ## Architecture
 
@@ -64,10 +66,11 @@ AI agents lose context when sessions end. One Brain solves this by giving agents
 - `context-compiler`: Context packet and handoff state generation
 - `policy-engine`: ACL enforcement and PII redaction
 - `auth-middleware`: JWT verification and scope validation
-- `embeddings`: OpenAI embeddings with deterministic fallback
+- `embeddings`: OpenAI embeddings, a built-in local model, or deterministic vectors
 - `storage`: S3-compatible object storage abstraction
 - `billing`: Usage tracking and entitlement enforcement
 - `connectors`: External source integrations (Notion, GitHub, etc.)
+- `one-brain`: The `one-brain` command that runs everything on one computer
 
 ## Features
 
@@ -105,6 +108,14 @@ AI agents lose context when sessions end. One Brain solves this by giving agents
 | `brain.artifact_list` | List brain artifacts (skills, docs, data) |
 | `brain.artifact_read` | Read artifact content from S3 |
 | `brain.skills_available` | List available skills for agents |
+
+### Auto-capture
+
+Your agent calls `brain_setup_capture` once. It gets a hook script and a hook token, and installs them with your approval. From then on the agent's hooks send each event to One Brain.
+
+- The hook hands the event to a background process and returns at once, so it does not slow the agent down.
+- The hook needs `bash` and `curl`.
+- With `OPENAI_API_KEY` set, One Brain turns each session into decisions, facts and tasks. Each extraction also sends up to 40 of the newest records that capture already made for you, so the same thing is not saved twice.
 
 ### Retrieval Features
 
@@ -158,7 +169,9 @@ Every mode downloads the database program (pg0, from GitHub) and a Prisma runtim
 
 After your agent sets up auto-capture, hooks send what happens in a session to the local server on your computer. With an OpenAI key and a yes at setup, One Brain turns sessions into decisions, facts and tasks.
 
-Nothing leaves your machine by default. With an OpenAI key, record text goes to OpenAI for embeddings. If extraction is on, prompts, tool inputs and tool results go to OpenAI too.
+Nothing leaves your machine by default. With an OpenAI key, record text goes to OpenAI for embeddings. If extraction is on, prompts, tool inputs and tool results go to OpenAI too, along with up to 40 of the newest records capture already made. Extraction uses the `gpt-6.1-terra` model, and OpenAI bills your key for it.
+
+The skill and artifact tools need file storage, so they are hidden on your own computer. `brain_ingest_text` shows only when extraction is on.
 
 | Command | What it does |
 |---------|--------------|
@@ -170,6 +183,7 @@ Nothing leaves your machine by default. With an OpenAI key, record text goes to 
 ### What it puts on your computer
 
 - A folder at `~/.one-brain`. Set `ONE_BRAIN_HOME` to put it somewhere else. It takes about 300 MB in text mode and about 700 MB with the built-in model (measured on macOS arm64, 2026-12-17).
+- The folder is private to your account. One Brain makes it that way, and checks it before it reads or runs anything inside. It refuses a folder that another user could change, and a folder whose full path is longer than 90 bytes.
 - Hook files in `~/.config/onebrain`, once your agent sets up auto-capture.
 - A database and a small local server. They keep running in the background until you run `one-brain stop`. The local server listens on a socket file in the One Brain folder and opens no network port.
 
@@ -351,10 +365,11 @@ one_brain/
 │   ├── context-compiler/    # Context compilation
 │   ├── policy-engine/       # ACL + PII redaction
 │   ├── auth-middleware/     # JWT verification
-│   ├── embeddings/          # OpenAI + deterministic
+│   ├── embeddings/          # OpenAI, local model, deterministic
 │   ├── storage/             # S3 abstraction
 │   ├── billing/             # Usage tracking
-│   └── connectors/          # External integrations
+│   ├── connectors/          # External integrations
+│   └── one-brain/           # The one-brain command
 ├── eval_harness/            # Release-gated evals
 ├── infra/migrations/        # Raw SQL migrations
 └── docs/                    # Architecture + planning
@@ -378,7 +393,7 @@ pnpm m3:eval         # Run evaluation harness
 
 ### Embedding Providers
 
-One Brain supports two embedding providers:
+One Brain supports three embedding providers:
 
 **Deterministic (default):**
 - Hash-based vectors, no external API
@@ -389,7 +404,12 @@ One Brain supports two embedding providers:
 - Uses OpenAI's embedding API
 - Higher quality semantic search
 - Requires `OPENAI_API_KEY`
-- Falls back to deterministic on failure
+- Fails the write when the key is missing. It never falls back to deterministic vectors, because the two cannot be compared
+
+**Local:**
+- A small model, `Xenova/all-MiniLM-L6-v2`, that runs on the machine
+- No API key, and no text leaves the machine
+- The `one-brain` command installs its runtime and turns it on when you pick the built-in search mode. It sets `EMBEDDING_PROVIDER=local` and `ONE_BRAIN_EMBED_RUNTIME`, the folder where `@huggingface/transformers` is installed
 
 Set `EMBEDDING_PROVIDER=openai` and provide `OPENAI_API_KEY` to use OpenAI embeddings.
 
@@ -445,6 +465,8 @@ Required:
 Optional:
 - `PORT`: HTTP server port (default 3000, auto-set by Railway)
 - `ALLOWED_ORIGINS`: CORS origins (comma-separated)
+- `OPENAI_CAPTURE_MODEL`: Model for extraction from agent sessions (default `gpt-6.1-terra`)
+- `OPENAI_INGEST_MODEL`: Model for extraction from text, uploads and connectors (default `gpt-4o-mini`)
 - `STORAGE_BUCKET`: S3 bucket for artifacts
 - `STORAGE_REGION`: S3 region
 - `STORAGE_ACCESS_KEY_ID`: S3 access key
@@ -493,6 +515,9 @@ docker compose up -d
 - ✅ Memory tiers (session/user/org)
 - ✅ Convention cascading
 - ✅ CI/CD pipeline
+- ✅ One command to run it on your own computer (`npx one-brain`)
+- ✅ Built-in embedding model that needs no API key
+- ✅ Auto-capture from agent hooks, with extraction from agent sessions
 
 ### Planned
 - Outbound webhooks for event subscriptions
