@@ -52,6 +52,8 @@ export type EmbeddingConfig = {
   localModel: string;
   localRuntimeDir?: string;
   localModelDir?: string;
+  localEmbeddingUrl?: string;
+  localEmbeddingToken?: string;
   dim: number;
 };
 
@@ -68,10 +70,13 @@ export function loadEmbeddingConfig(): EmbeddingConfig {
     localModel: process.env.LOCAL_EMBEDDING_MODEL ?? DEFAULT_LOCAL_EMBEDDING_MODEL,
     localRuntimeDir: process.env.ONE_BRAIN_EMBED_RUNTIME,
     localModelDir: process.env.ONE_BRAIN_EMBED_MODELS,
+    localEmbeddingUrl: process.env.LOCAL_EMBEDDING_URL,
+    localEmbeddingToken: process.env.LOCAL_EMBEDDING_TOKEN,
     dim: Number(process.env.EMBEDDING_DIM ?? String(DEFAULT_EMBEDDING_DIM))
   };
 }
 
+const REMOTE_EMBED_TIMEOUT_MS = 30_000;
 const LOCAL_RUNTIME_MISSING = "EMBEDDING_PROVIDER=local but the embedding runtime is not installed";
 
 type LocalExtractor = (
@@ -113,10 +118,39 @@ async function loadLocalExtractor(config: EmbeddingConfig): Promise<LocalExtract
   }
 }
 
-async function embedLocal(texts: string[], config: EmbeddingConfig): Promise<number[][]> {
+async function embedInProcess(texts: string[], config: EmbeddingConfig): Promise<number[][]> {
   const extractor = await loadLocalExtractor(config);
   const output = await extractor(texts, { pooling: "mean", normalize: true });
-  const vectors = output.tolist();
+  return output.tolist();
+}
+
+function isVectorList(value: unknown, count: number): value is number[][] {
+  return Array.isArray(value) && value.length === count
+    && value.every((vector) => Array.isArray(vector) && vector.every((item) => typeof item === "number"));
+}
+
+async function embedRemote(texts: string[], url: string, token: string | undefined): Promise<number[][] | null> {
+  try {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${token ?? ""}` },
+      body: JSON.stringify({ texts }),
+      signal: AbortSignal.timeout(REMOTE_EMBED_TIMEOUT_MS)
+    });
+    if (!response.ok) return null;
+    const body: unknown = await response.json();
+    const vectors = typeof body === "object" && body !== null && "vectors" in body ? body.vectors : null;
+    return isVectorList(vectors, texts.length) ? vectors : null;
+  } catch {
+    return null;
+  }
+}
+
+async function embedLocal(texts: string[], config: EmbeddingConfig): Promise<number[][]> {
+  const remote = config.localEmbeddingUrl
+    ? await embedRemote(texts, config.localEmbeddingUrl, config.localEmbeddingToken)
+    : null;
+  const vectors = remote ?? await embedInProcess(texts, config);
   if (vectors.length !== texts.length) {
     throw new Error(`Local model returned ${vectors.length} vectors for ${texts.length} texts (model=${config.localModel})`);
   }

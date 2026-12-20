@@ -1,9 +1,10 @@
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { applyEnv, buildEnv, reloadConfig } from "./env.js";
-import { paths, vectorsByFor, type LocalConfig, type SearchMode } from "./home.js";
+import { applyEnv, buildEnv, embedToken, reloadConfig } from "./env.js";
+import { paths, vectorsByFor, writeConfig, type LocalConfig, type SearchMode } from "./home.js";
 
 function config(overrides: Partial<LocalConfig> = {}, mode: SearchMode = "text"): LocalConfig {
   return {
@@ -102,10 +103,55 @@ describe("buildEnv", () => {
     expect(env.OPENAI_INGEST_MODEL).toBeUndefined();
   });
 
+  it("drops the shell's agent session model choice", () => {
+    expect(buildEnv(config({ extraction: true }, "local"), { OPENAI_CAPTURE_MODEL: "other-model" }).OPENAI_CAPTURE_MODEL)
+      .toBeUndefined();
+  });
+
   it("does not change the object it was given", () => {
     const base = { ...FOREIGN };
     buildEnv(config(), base);
     expect(base).toEqual(FOREIGN);
+  });
+});
+
+const EMBED_KEYS = ["LOCAL_EMBEDDING_URL", "LOCAL_EMBEDDING_TOKEN"] as const;
+const PARENT_WITH_EMBED = { LOCAL_EMBEDDING_URL: "http://127.0.0.1:1/embed", LOCAL_EMBEDDING_TOKEN: "stale" };
+
+describe("embedding through the local server", () => {
+  it("hashes the database password into the token", () => {
+    expect(embedToken("secret")).toBe(createHash("sha256").update("embed:secret").digest("hex"));
+    expect(embedToken("secret")).not.toBe(embedToken("other"));
+  });
+
+  it("never gives the server the url or token, even from a parent that has them", () => {
+    for (const mode of ["text", "local", "openai"] as const) {
+      const env = buildEnv(config({}, mode), { ...PARENT_WITH_EMBED });
+      for (const key of EMBED_KEYS) expect(env[key]).toBeUndefined();
+    }
+  });
+
+  it("gives an agent the url and token in local mode only", () => {
+    const local = buildEnv(config({}, "local"), { ...PARENT_WITH_EMBED }, true);
+    expect(local.LOCAL_EMBEDDING_URL).toBe("http://127.0.0.1:8787/embed");
+    expect(local.LOCAL_EMBEDDING_TOKEN).toBe(embedToken("secret"));
+    for (const mode of ["text", "openai"] as const) {
+      const env = buildEnv(config({}, mode), { ...PARENT_WITH_EMBED }, true);
+      for (const key of EMBED_KEYS) expect(env[key]).toBeUndefined();
+    }
+  });
+
+  it("applyEnv for an agent sets them and for anything else removes them", () => {
+    const saved = { ...process.env };
+    try {
+      applyEnv(config({}, "local"), true);
+      expect(process.env.LOCAL_EMBEDDING_URL).toBe("http://127.0.0.1:8787/embed");
+      applyEnv(config({}, "local"));
+      for (const key of EMBED_KEYS) expect(process.env[key]).toBeUndefined();
+    } finally {
+      for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+      Object.assign(process.env, saved);
+    }
   });
 });
 
@@ -173,6 +219,17 @@ describe("reloadConfig", () => {
     expect(() => reloadConfig()).not.toThrow();
     expect(process.env).toEqual(before);
     expect(written).toHaveBeenCalledTimes(1);
+  });
+
+  it("an agent's reload follows a changed server port and a server's reload never adds the keys", () => {
+    writeConfig(config({}, "local"));
+    reloadConfig(true);
+    expect(process.env.LOCAL_EMBEDDING_URL).toBe("http://127.0.0.1:8787/embed");
+    writeConfig(config({ server: { port: 9001 } }, "local"));
+    reloadConfig(true);
+    expect(process.env.LOCAL_EMBEDDING_URL).toBe("http://127.0.0.1:9001/embed");
+    reloadConfig();
+    for (const key of EMBED_KEYS) expect(process.env[key]).toBeUndefined();
   });
 
   it("a missing config leaves the environment untouched", () => {

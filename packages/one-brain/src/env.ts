@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { watchFile } from "node:fs";
 import { logLine } from "./error-log.js";
 import { paths, readConfig, type LocalConfig, type SearchMode } from "./home.js";
@@ -17,7 +18,10 @@ const REMOVED_KEYS = [
   "OPENAI_BASE_URL",
   "OPENAI_EMBEDDING_MODEL",
   "OPENAI_INGEST_MODEL",
+  "OPENAI_CAPTURE_MODEL",
   "LOCAL_EMBEDDING_MODEL",
+  "LOCAL_EMBEDDING_URL",
+  "LOCAL_EMBEDDING_TOKEN",
   "EMBEDDING_DIM",
   "ONE_BRAIN_MCP_CLAIMS_JSON",
   "MCP_CLAIMS_JSON",
@@ -40,7 +44,11 @@ export function databaseUrl(config: LocalConfig): string {
   return `postgresql://${DATABASE_USER}:${encodeURIComponent(password)}@127.0.0.1:${port}/${DATABASE_NAME}?connection_limit=${CONNECTION_LIMIT}`;
 }
 
-export function buildEnv(config: LocalConfig, base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+export function embedToken(password: string): string {
+  return createHash("sha256").update(`embed:${password}`).digest("hex");
+}
+
+export function buildEnv(config: LocalConfig, base: NodeJS.ProcessEnv, forAgent = false): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...base };
   for (const key of REMOVED_KEYS) delete env[key];
   delete env.ONE_BRAIN_EXTRACTION;
@@ -56,6 +64,10 @@ export function buildEnv(config: LocalConfig, base: NodeJS.ProcessEnv): NodeJS.P
   if (config.search.mode === "local") {
     env.ONE_BRAIN_EMBED_RUNTIME = paths.embedRuntime();
     env.ONE_BRAIN_EMBED_MODELS = paths.models();
+    if (forAgent) {
+      env.LOCAL_EMBEDDING_URL = `http://127.0.0.1:${config.server.port}/embed`;
+      env.LOCAL_EMBEDDING_TOKEN = embedToken(config.database.password);
+    }
   }
   if ((config.search.mode === "openai" || config.extraction) && config.openaiApiKey) {
     env.OPENAI_API_KEY = config.openaiApiKey;
@@ -64,8 +76,8 @@ export function buildEnv(config: LocalConfig, base: NodeJS.ProcessEnv): NodeJS.P
   return env;
 }
 
-export function applyEnv(config: LocalConfig): void {
-  const next = buildEnv(config, process.env);
+export function applyEnv(config: LocalConfig, forAgent = false): void {
+  const next = buildEnv(config, process.env, forAgent);
   for (const key of Object.keys(process.env)) {
     if (!(key in next)) delete process.env[key];
   }
@@ -74,15 +86,15 @@ export function applyEnv(config: LocalConfig): void {
   }
 }
 
-export function reloadConfig(): void {
+export function reloadConfig(forAgent = false): void {
   try {
     const config = readConfig();
-    if (config) applyEnv(config);
+    if (config) applyEnv(config, forAgent);
   } catch (error) {
     logLine(CONFIG_LOG, `could not reload config.json: ${error instanceof Error ? error.message : "unknown error"}`);
   }
 }
 
-export function watchConfig(): void {
-  watchFile(paths.config(), { interval: WATCH_INTERVAL_MS }, reloadConfig).unref();
+export function watchConfig(forAgent = false): void {
+  watchFile(paths.config(), { interval: WATCH_INTERVAL_MS }, () => reloadConfig(forAgent)).unref();
 }

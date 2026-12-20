@@ -2,13 +2,14 @@ import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, unwatchFile, writeFileSync } from "node:fs";
 import type { Server } from "node:http";
-import { createServer, type Socket } from "node:net";
+import { connect, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { writeDecisionForPrincipal } from "@one-brain/continuity-writes";
 import { prisma } from "@one-brain/db";
 import { issueHookToken } from "@one-brain/mcp-server/hook-auth";
+import { embedToken } from "./env.js";
 import { ensureIdentity } from "./database.js";
 import { paths, readConfig, vectorsByFor, writeConfig, type LocalConfig } from "./home.js";
 import { closeLocalServer, ensureServer, rewriteHookCredentials, serve, serverRunning, startLocalServer, stopServer } from "./local-server.js";
@@ -22,6 +23,7 @@ vi.mock("@one-brain/continuity-writes", async (importOriginal) => {
   return { ...actual, drainVectorOutbox: mockDrain };
 });
 
+const EMBED_TOKEN = embedToken("test-password");
 const CREDENTIALS_MODE = 0o600;
 const WAIT_STEP_MS = 100;
 const SLOW_HEALTH_MS = 2000;
@@ -50,7 +52,7 @@ function localConfig(port = 1): LocalConfig {
 }
 
 async function listen(port = 0, tenantId: string = randomUUID()): Promise<{ server: Server; port: number }> {
-  const server = await startLocalServer(port, tenantId);
+  const server = await startLocalServer(port, tenantId, EMBED_TOKEN);
   servers.push(server);
   const address = server.address();
   if (address === null || typeof address === "string") throw new Error("no address");
@@ -462,5 +464,82 @@ describe("rewriteHookCredentials", () => {
     writeFileSync(file, `HOOK_TOKEN=x\r\nMCP_URL=${from}\r\n`, { mode: CREDENTIALS_MODE });
     expect(rewriteHookCredentials(from, to)).toBe(1);
     expect(readFileSync(file, "utf8")).toBe(`HOOK_TOKEN=x\r\nMCP_URL=${to}\r\n`);
+  });
+});
+
+describe("the embed route", () => {
+  const MAX_BODY_BYTES = 1024 * 1024;
+
+  async function post(port: number, body: string, token: string | null = EMBED_TOKEN): Promise<Response> {
+    return fetch(`http://127.0.0.1:${port}/embed`, {
+      method: "POST",
+      headers: token === null ? {} : { authorization: `Bearer ${token}` },
+      body,
+    });
+  }
+
+  it("answers 401 without the token and with a wrong one, and embeds nothing", async () => {
+    const { port } = await listen();
+    expect((await post(port, JSON.stringify({ texts: ["a"] }), null)).status).toBe(401);
+    expect((await post(port, JSON.stringify({ texts: ["a"] }), "wrong")).status).toBe(401);
+    expect((await post(port, JSON.stringify({ texts: ["a"] }), embedToken("other-password"))).status).toBe(401);
+  });
+
+  it("returns one vector per text with the right token", async () => {
+    const { port } = await listen();
+    const response = await post(port, JSON.stringify({ texts: ["first", "second"] }));
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { vectors: number[][] };
+    expect(body.vectors).toHaveLength(2);
+    expect(body.vectors[0]).toHaveLength(1536);
+  });
+
+  it("answers 405 to other methods", async () => {
+    const { port } = await listen();
+    expect((await fetch(`http://127.0.0.1:${port}/embed`)).status).toBe(405);
+    expect((await fetch(`http://127.0.0.1:${port}/embed`, { method: "PUT", body: "{}" })).status).toBe(405);
+  });
+
+  it("answers 400 to a body that is not a list of texts", async () => {
+    const { port } = await listen();
+    for (const body of ["not json", "{}", JSON.stringify({ texts: "a" }), JSON.stringify({ texts: [1] }), JSON.stringify([])]) {
+      expect((await post(port, body)).status).toBe(400);
+    }
+  });
+
+  it("answers 413 to a body over 1 MB", async () => {
+    const { port } = await listen();
+    const big = JSON.stringify({ texts: ["x".repeat(MAX_BODY_BYTES)] });
+    expect((await post(port, big)).status).toBe(413);
+  });
+
+  it("answers 413 every time to bodies far over 1 MB", async () => {
+    const { port } = await listen();
+    for (const megabytes of [5, 50]) {
+      const big = JSON.stringify({ texts: ["x".repeat(megabytes * MAX_BODY_BYTES)] });
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        expect((await post(port, big)).status).toBe(413);
+      }
+    }
+  });
+
+  it("survives a client that aborts mid-body and keeps answering", async () => {
+    const { port } = await listen();
+    const rejections: unknown[] = [];
+    const record = (reason: unknown) => rejections.push(reason);
+    process.on("unhandledRejection", record);
+    try {
+      const socket = connect(port, "127.0.0.1");
+      await new Promise<void>((resolve) => socket.once("connect", resolve));
+      socket.write(`POST /embed HTTP/1.1\r\nhost: x\r\nauthorization: Bearer ${EMBED_TOKEN}\r\ncontent-length: 1000\r\n\r\n{"texts"`);
+      await new Promise((resolve) => setTimeout(resolve, WAIT_STEP_MS));
+      socket.destroy();
+      await new Promise((resolve) => setTimeout(resolve, WAIT_STEP_MS * 2));
+      const response = await post(port, JSON.stringify({ texts: ["a"] }));
+      expect(response.status).toBe(200);
+      expect(rejections).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", record);
+    }
   });
 });

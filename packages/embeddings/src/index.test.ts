@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as adapter from "./index.js";
 
 afterEach(() => {
@@ -95,6 +95,8 @@ describe("embedding adapter", () => {
     expect(create).toHaveBeenCalledTimes(4);
   });
 });
+
+const mockFetch = vi.fn();
 
 type FakeCall = { kind: "pipeline" | "run"; task?: string; model?: string; options: unknown; input?: string[]; cacheDir?: unknown };
 
@@ -205,5 +207,94 @@ describe("local embedding provider", () => {
     await adapter.embedQueryText("same query", localConfig({ localRuntimeDir, localModel: "model-b" }));
     const models = fakeCalls.filter((call) => call.kind === "run").map((call) => call.model);
     expect(models).toEqual(["model-a", "model-b"]);
+  });
+});
+
+describe("local embedding through the local server", () => {
+  const url = "http://127.0.0.1:9/embed";
+  const token = "token-1";
+
+  beforeEach(() => {
+    mockFetch.mockReset();
+    vi.stubGlobal("fetch", mockFetch);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    fakeCalls.length = 0;
+    delete process.env.LOCAL_EMBEDDING_URL;
+    delete process.env.LOCAL_EMBEDDING_TOKEN;
+  });
+
+  function reply(body: unknown, status = 200): Response {
+    return new Response(JSON.stringify(body), { status });
+  }
+
+  it("reads the server address and token from the environment", () => {
+    process.env.LOCAL_EMBEDDING_URL = url;
+    process.env.LOCAL_EMBEDDING_TOKEN = token;
+    expect(adapter.loadEmbeddingConfig()).toMatchObject({ localEmbeddingUrl: url, localEmbeddingToken: token });
+  });
+
+  it("asks the server and does not load the model in this process", async () => {
+    mockFetch.mockResolvedValue(reply({ vectors: [Array(384).fill(0.5)] }));
+    const config = localConfig({ localEmbeddingUrl: url, localEmbeddingToken: token });
+    const vector = await adapter.embedText("hello", config);
+    expect(vector).toHaveLength(1536);
+    expect(vector.slice(0, 384).every((value) => value === 0.5)).toBe(true);
+    expect(vector.slice(384).every((value) => value === 0)).toBe(true);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    const [calledUrl, init] = mockFetch.mock.calls[0] as [string, RequestInit];
+    expect(calledUrl).toBe(url);
+    expect(init.method).toBe("POST");
+    expect(new Headers(init.headers).get("authorization")).toBe(`Bearer ${token}`);
+    expect(JSON.parse(String(init.body))).toEqual({ texts: ["hello"] });
+    expect(fakeCalls).toHaveLength(0);
+  });
+
+  it("embeds in this process when the server cannot be reached", async () => {
+    mockFetch.mockRejectedValue(new TypeError("fetch failed"));
+    const localRuntimeDir = makeFakeRuntime();
+    const vector = await adapter.embedText("hello", localConfig({ localRuntimeDir, localEmbeddingUrl: url, localEmbeddingToken: token }));
+    expect(vector.slice(0, 384).every((value) => value === 0.05)).toBe(true);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(fakeCalls.some((call) => call.kind === "run")).toBe(true);
+  });
+
+  it("embeds in this process when the server answers 401", async () => {
+    mockFetch.mockResolvedValue(reply({ error: "unauthorized" }, 401));
+    const localRuntimeDir = makeFakeRuntime();
+    const vector = await adapter.embedText("hello", localConfig({ localRuntimeDir, localEmbeddingUrl: url, localEmbeddingToken: token }));
+    expect(vector.slice(0, 384).every((value) => value === 0.05)).toBe(true);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(fakeCalls.some((call) => call.kind === "run")).toBe(true);
+  });
+
+  it("embeds in this process when the server returns the wrong number of vectors or the wrong shape", async () => {
+    const localRuntimeDir = makeFakeRuntime();
+    const config = localConfig({ localRuntimeDir, localEmbeddingUrl: url, localEmbeddingToken: token });
+    for (const body of [{ vectors: [] }, { vectors: "nope" }, { other: 1 }, { vectors: [["a"]] }]) {
+      mockFetch.mockResolvedValueOnce(reply(body));
+      const vector = await adapter.embedText("hello", config);
+      expect(vector.slice(0, 384).every((value) => value === 0.05)).toBe(true);
+    }
+    expect(mockFetch).toHaveBeenCalledTimes(4);
+    expect(fakeCalls.filter((call) => call.kind === "run")).toHaveLength(4);
+  });
+
+  it("applies the dimension check to vectors from the server", async () => {
+    mockFetch.mockResolvedValue(reply({ vectors: [Array(384).fill(0.5)] }));
+    const localRuntimeDir = makeFakeRuntime();
+    await expect(adapter.embedText("hello", localConfig({ localRuntimeDir, dim: 128, localEmbeddingUrl: url, localEmbeddingToken: token })))
+      .rejects.toThrow(/dim/);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(fakeCalls.some((call) => call.kind === "run")).toBe(false);
+  });
+
+  it("never calls the server for the other providers", async () => {
+    const config = { provider: "deterministic" as const, openaiModel: "unused", localModel: "unused", dim: 8,
+      localEmbeddingUrl: url, localEmbeddingToken: token };
+    await adapter.embedText("hello", config);
+    expect(mockFetch).not.toHaveBeenCalled();
   });
 });

@@ -19,7 +19,7 @@ export async function startServerOrCarryOn(config: LocalConfig, launch?: (config
 export async function runMcp(): Promise<void> {
   const ready = await ensureReady({ interactive: false });
   const config = await startServerOrCarryOn(ready);
-  applyEnv(config);
-  watchConfig();
+  applyEnv(config, true);
+  watchConfig(true);
   await (await import("./server.js")).startStdioServer();
 }

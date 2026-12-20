@@ -4,7 +4,8 @@ import { createServer as createHttpServer, type Server } from "node:http";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { applyEnv, buildEnv, watchConfig } from "./env.js";
+import { applyEnv, buildEnv, embedToken, watchConfig } from "./env.js";
+import { handleEmbed } from "./embed-route.js";
 import { logLine } from "./error-log.js";
 import { ensureHome, ensureLogs, paths, PRIVATE_FILE_MODE, readConfig, withLock, writeConfig, type LocalConfig } from "./home.js";
 import { canBind, findFreePort } from "./pg0.js";
@@ -36,6 +37,10 @@ function logQueueFailure(error: unknown): void {
   logLine(SERVER_LOG, `queue run failed: ${error instanceof Error ? error.message : String(error)}`);
 }
 
+function logEmbedFailure(error: unknown): void {
+  logLine(SERVER_LOG, `embed request failed: ${error instanceof Error ? error.message : String(error)}`);
+}
+
 type DrainVectorOutbox = typeof import("@one-brain/continuity-writes").drainVectorOutbox;
 
 type QueueTimer = { stop: () => Promise<void> };
@@ -65,7 +70,11 @@ function isPidRequest(url: string | undefined): boolean {
   return url === "/pid";
 }
 
-export async function startLocalServer(port: number, tenantId: string): Promise<Server> {
+function isEmbedRequest(url: string | undefined): boolean {
+  return url === "/embed";
+}
+
+export async function startLocalServer(port: number, tenantId: string, token: string): Promise<Server> {
   const { createHttpApp } = await import("@one-brain/mcp-server/http");
   const { drainVectorOutbox } = await import("@one-brain/continuity-writes");
   const app = createHttpApp({ hookTokenOnly: true });
@@ -74,6 +83,10 @@ export async function startLocalServer(port: number, tenantId: string): Promise<
       if (isPidRequest(request.url)) {
         response.writeHead(200, { "content-type": "application/json" });
         response.end(JSON.stringify({ pid: process.pid }));
+        return;
+      }
+      if (isEmbedRequest(request.url)) {
+        handleEmbed(request, response, token).catch(logEmbedFailure);
         return;
       }
       app(request, response);
@@ -99,7 +112,7 @@ export async function closeLocalServer(server: Server): Promise<void> {
 export async function serve(config: LocalConfig): Promise<Server> {
   applyEnv(config);
   watchConfig();
-  const server = await startLocalServer(config.server.port, config.tenantId);
+  const server = await startLocalServer(config.server.port, config.tenantId, embedToken(config.database.password));
   ensureHome();
   writeFileSync(paths.serverPid(), String(process.pid), { mode: PRIVATE_FILE_MODE });
   server.once("close", () => rmSync(paths.serverPid(), { force: true }));
