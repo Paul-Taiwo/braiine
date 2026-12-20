@@ -160,8 +160,9 @@ export function buildWriteHandlers(
           }))
         : [];
 
+      const eventId = `evt_${randomUUID()}`;
       const persisted = await appendEventLog({
-        id: `evt_${randomUUID()}`,
+        id: eventId,
         tenantId: safeInput.tenantId,
         actorId: claims.sub,
         agentId: claims.client_id ?? null,
@@ -172,9 +173,7 @@ export function buildWriteHandlers(
         payloadJson: safeInput.payload,
         provenanceJson: normalizedProvenance,
         evidenceLinks,
-        idempotencyKey:
-          idempotencyFromProvenance ??
-          `capture_${claims.sub}_${safeInput.scope.scopeType}_${safeInput.scope.scopeId}_${safeInput.eventType}_${continuityNow().getTime()}`
+        idempotencyKey: idempotencyFromProvenance ?? `capture_${eventId}`
       });
 
       if (persisted.inserted) {

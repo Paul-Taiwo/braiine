@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -38,7 +38,7 @@ describe.skipIf(process.env.ONE_BRAIN_E2E !== "1")("pg0 and the runtimes", () =>
     const bin = await ensurePg0();
     expect(bin).toBe(paths.pg0Bin());
     expect(existsSync(bin)).toBe(true);
-    const sha = execFileSync("shasum", ["-a", "256", bin], { encoding: "utf8" }).split(" ")[0];
+    const sha = createHash("sha256").update(readFileSync(bin)).digest("hex");
     expect(sha).toBe(PG0_SHA256[pg0AssetName(process.platform, process.arch, detectLibc())]);
   });
 

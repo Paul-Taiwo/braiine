@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { paths } from "./home.js";
-import { ensurePg0, findFreePort, pg0AssetName, pg0Running, startPg0, stopPg0 } from "./pg0.js";
+import { detectLibc, ensurePg0, findFreePort, pg0AssetName, pg0Running, startPg0, stopPg0 } from "./pg0.js";
 import { installRuntime } from "./runtime.js";
 
 const fake = Buffer.alloc(200_000, 7);
@@ -45,7 +45,7 @@ afterEach(async () => {
   rmSync(root, { recursive: true, force: true });
 });
 
-const asset = pg0AssetName("darwin", "arm64", "gnu");
+const asset = pg0AssetName(process.platform, process.arch, detectLibc());
 
 describe("pg0AssetName", () => {
   it("maps each supported platform to its file, and refuses others", () => {
