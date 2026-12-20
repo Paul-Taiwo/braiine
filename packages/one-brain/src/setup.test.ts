@@ -12,7 +12,6 @@ function config(mode: SearchMode = "text", overrides: Partial<LocalConfig> = {})
     extraction: false,
     openaiApiKey: null,
     database: { port: 1, password: "x" },
-    server: { port: 2 },
     migratedWith: null,
     ...overrides,
   };

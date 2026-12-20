@@ -18,7 +18,6 @@ function config(email: string | null = null): LocalConfig {
     extraction: false,
     openaiApiKey: null,
     database: { port: 1, password: "x" },
-    server: { port: 2 },
     migratedWith: null,
   };
 }

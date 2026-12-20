@@ -1,5 +1,7 @@
+import { request, type IncomingMessage } from "node:http";
 import { createRequire } from "node:module";
 import { join } from "node:path";
+import { json } from "node:stream/consumers";
 import { pathToFileURL } from "node:url";
 import OpenAI from "openai";
 
@@ -52,8 +54,7 @@ export type EmbeddingConfig = {
   localModel: string;
   localRuntimeDir?: string;
   localModelDir?: string;
-  localEmbeddingUrl?: string;
-  localEmbeddingToken?: string;
+  localEmbeddingSocket?: string;
   dim: number;
 };
 
@@ -70,8 +71,7 @@ export function loadEmbeddingConfig(): EmbeddingConfig {
     localModel: process.env.LOCAL_EMBEDDING_MODEL ?? DEFAULT_LOCAL_EMBEDDING_MODEL,
     localRuntimeDir: process.env.ONE_BRAIN_EMBED_RUNTIME,
     localModelDir: process.env.ONE_BRAIN_EMBED_MODELS,
-    localEmbeddingUrl: process.env.LOCAL_EMBEDDING_URL,
-    localEmbeddingToken: process.env.LOCAL_EMBEDDING_TOKEN,
+    localEmbeddingSocket: process.env.LOCAL_EMBEDDING_SOCKET,
     dim: Number(process.env.EMBEDDING_DIM ?? String(DEFAULT_EMBEDDING_DIM))
   };
 }
@@ -129,16 +129,26 @@ function isVectorList(value: unknown, count: number): value is number[][] {
     && value.every((vector) => Array.isArray(vector) && vector.every((item) => typeof item === "number"));
 }
 
-async function embedRemote(texts: string[], url: string, token: string | undefined): Promise<number[][] | null> {
-  try {
-    const response = await fetch(url, {
+function postOverSocket(socketPath: string, path: string, body: string): Promise<IncomingMessage> {
+  return new Promise((resolve, reject) => {
+    request({
+      socketPath,
+      path,
       method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${token ?? ""}` },
-      body: JSON.stringify({ texts }),
+      headers: { "content-type": "application/json" },
       signal: AbortSignal.timeout(REMOTE_EMBED_TIMEOUT_MS)
-    });
-    if (!response.ok) return null;
-    const body: unknown = await response.json();
+    }, resolve).on("error", reject).end(body);
+  });
+}
+
+async function embedRemote(texts: string[], socketPath: string): Promise<number[][] | null> {
+  try {
+    const response = await postOverSocket(socketPath, "/embed", JSON.stringify({ texts }));
+    if (response.statusCode !== 200) {
+      response.destroy();
+      return null;
+    }
+    const body: unknown = await json(response);
     const vectors = typeof body === "object" && body !== null && "vectors" in body ? body.vectors : null;
     return isVectorList(vectors, texts.length) ? vectors : null;
   } catch {
@@ -147,9 +157,7 @@ async function embedRemote(texts: string[], url: string, token: string | undefin
 }
 
 async function embedLocal(texts: string[], config: EmbeddingConfig): Promise<number[][]> {
-  const remote = config.localEmbeddingUrl
-    ? await embedRemote(texts, config.localEmbeddingUrl, config.localEmbeddingToken)
-    : null;
+  const remote = config.localEmbeddingSocket ? await embedRemote(texts, config.localEmbeddingSocket) : null;
   const vectors = remote ?? await embedInProcess(texts, config);
   if (vectors.length !== texts.length) {
     throw new Error(`Local model returned ${vectors.length} vectors for ${texts.length} texts (model=${config.localModel})`);

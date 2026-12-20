@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { paths } from "./home.js";
+import { ensureHome, paths } from "./home.js";
 import { runPrisma } from "./runtime.js";
 
 describe("runPrisma", () => {
@@ -10,7 +10,7 @@ describe("runPrisma", () => {
   let root = "";
 
   beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), "one-brain-runtime-"));
+    root = mkdtempSync(join(tmpdir(), "ob-runtime-"));
     process.env.ONE_BRAIN_HOME = join(root, ".one-brain");
   });
 
@@ -21,6 +21,7 @@ describe("runPrisma", () => {
   });
 
   it("turns off Prisma's usage ping in the child", async () => {
+    ensureHome();
     const cli = join(paths.prismaRuntime(), "node_modules", "prisma", "build");
     mkdirSync(cli, { recursive: true });
     const seen = join(root, "seen");

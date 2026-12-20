@@ -1,9 +1,9 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { logError, logLine, redactSecrets } from "./error-log.js";
-import { homeDir, paths } from "./home.js";
+import { ensureHome, paths } from "./home.js";
 
 const PNPM_PATH = "at load (/app/node_modules/.pnpm/zod@3.23.8/node_modules/zod/index.js:10:5)";
 
@@ -45,7 +45,7 @@ describe("the error log", () => {
   });
 
   it("does not throw when the log cannot be written, and says so on standard error only", () => {
-    mkdirSync(homeDir(), { recursive: true });
+    ensureHome();
     writeFileSync(paths.logs(), "not a folder");
     const errors: string[] = [];
     const stdout = vi.spyOn(process.stdout, "write").mockImplementation(() => true);

@@ -40,7 +40,7 @@ async function countLines(config: LocalConfig): Promise<string[]> {
 export async function statusLines(): Promise<string[]> {
   const config = readConfig();
   if (!config) return [NO_SETUP_MESSAGE];
-  const [databaseUp, serverUp] = await Promise.all([pg0Running(), serverRunning(config.server.port)]);
+  const [databaseUp, serverUp] = await Promise.all([pg0Running(), serverRunning()]);
   const lines = [
     `The database is ${databaseUp ? "running" : "stopped"}.`,
     `The local server is ${serverUp ? "running" : "stopped"}.`,

@@ -1,5 +1,5 @@
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { type Server } from "node:net";
 import { tmpdir } from "node:os";
@@ -8,6 +8,7 @@ import { expect } from "vitest";
 import { databaseUrl } from "./env.js";
 import type { LocalConfig } from "./home.js";
 import { findFreePort } from "./pg0.js";
+import { askSocket } from "./test-support.js";
 
 export const packageDir = resolve(__dirname, "..");
 export const cli = join(packageDir, "dist", "cli.cjs");
@@ -20,6 +21,9 @@ const SETUP_TIMEOUT_MS = 600_000;
 const PTY_SHELL_BSD = 'cat | script -q /dev/null "$@"';
 const PTY_SHELL_LINUX = 'cat | script -qec "$*" /dev/null';
 const PROMPT_POLL_MS = 100;
+const SOCKET_FILE = "server.sock";
+const PRIVATE_DIR_MODE = 0o700;
+const HEALTH_TIMEOUT_MS = 1000;
 const QUERY_SCRIPT = `const { PrismaClient } = require("@prisma/client");
 const prisma = new PrismaClient({ log: [] });
 prisma.$queryRawUnsafe(process.argv[1])
@@ -32,11 +36,15 @@ export type Message = { jsonrpc?: string; id?: number; result?: { content?: { te
 export type Home = { root: string; home: string; env: NodeJS.ProcessEnv };
 
 export function makeHome(extraEnv: NodeJS.ProcessEnv = {}): Home {
-  const root = mkdtempSync(join(tmpdir(), "one-brain-mcp-e2e-"));
+  const root = mkdtempSync(join(tmpdir(), "ob-e2e-"));
   const home = join(root, ".one-brain");
   const userHome = join(root, "user");
   mkdirSync(userHome, { recursive: true });
   return { root, home, env: { PATH: process.env.PATH, HOME: userHome, ONE_BRAIN_HOME: home, ...extraEnv } };
+}
+
+export function socketOf(home: Home): string {
+  return join(realpathSync(home.home), SOCKET_FILE);
 }
 
 export function readSavedConfig(home: Home): LocalConfig {
@@ -257,6 +265,7 @@ export function createHarness() {
   function seeded(extraEnv: NodeJS.ProcessEnv = {}): Home {
     if (!existsSync(join(seed, "bin", "pg0"))) throw new Error("The first test did not leave a seed, so this test cannot start.");
     const home = track(makeHome(extraEnv));
+    mkdirSync(home.home, { mode: PRIVATE_DIR_MODE });
     mkdirSync(join(home.home, "bin"), { recursive: true });
     mkdirSync(join(home.home, "runtime"), { recursive: true });
     cpSync(join(seed, "bin", "pg0"), join(home.home, "bin", "pg0"));
@@ -279,9 +288,9 @@ export function createHarness() {
     return (JSON.parse(output) as { running: boolean }).running;
   }
 
-  async function answersHealth(port: number): Promise<boolean> {
+  async function answersHealth(home: Home): Promise<boolean> {
     try {
-      return (await fetch(`http://127.0.0.1:${port}/healthz`, { signal: AbortSignal.timeout(1000) })).ok;
+      return (await askSocket(socketOf(home), "/healthz", { signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS) })).status === 200;
     } catch {
       return false;
     }
@@ -296,7 +305,7 @@ export function createHarness() {
   }
 
   function writeSavedConfig(home: Home, config: LocalConfig): void {
-    mkdirSync(home.home, { recursive: true });
+    mkdirSync(home.home, { recursive: true, mode: PRIVATE_DIR_MODE });
     writeFileSync(join(home.home, "config.json"), JSON.stringify(config));
   }
 
@@ -310,7 +319,6 @@ export function createHarness() {
       extraction: false,
       openaiApiKey: null,
       database: { port: await findFreePort(), password: "unused" },
-      server: { port: await findFreePort() },
       migratedWith: null,
     };
   }

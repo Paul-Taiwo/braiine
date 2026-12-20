@@ -9,6 +9,7 @@ import { stopPg0 } from "./pg0.js";
 import { packageVersion } from "./runtime.js";
 
 const CONFIG_MODE = 0o600;
+const PRIVATE_DIR_MODE = 0o700;
 const STARTUP_SETTLE_MS = 1500;
 const WATCH_POLL_WAIT_MS = 5000;
 const OUTBOX_WHERE = { queueName: "vector-index" };
@@ -43,10 +44,10 @@ describe.skipIf(process.env.ONE_BRAIN_E2E !== "1")("a first run that fails half-
 
   beforeAll(() => {
     savedEnv = { ...process.env };
-    tmp = mkdtempSync(join(tmpdir(), "one-brain-database-e2e-"));
+    tmp = mkdtempSync(join(tmpdir(), "ob-db-e2e-"));
     process.env.ONE_BRAIN_HOME = join(tmp, ".one-brain");
     delete process.env.PG0_HOME;
-    mkdirSync(process.env.ONE_BRAIN_HOME, { recursive: true });
+    mkdirSync(process.env.ONE_BRAIN_HOME, { recursive: true, mode: PRIVATE_DIR_MODE });
   });
 
   afterAll(async () => {
@@ -79,10 +80,10 @@ describe.skipIf(process.env.ONE_BRAIN_E2E !== "1")("database and identity", () =
 
   beforeAll(() => {
     savedEnv = { ...process.env };
-    tmp = mkdtempSync(join(tmpdir(), "one-brain-database-e2e-"));
+    tmp = mkdtempSync(join(tmpdir(), "ob-db-e2e-"));
     process.env.ONE_BRAIN_HOME = join(tmp, ".one-brain");
     delete process.env.PG0_HOME;
-    mkdirSync(process.env.ONE_BRAIN_HOME, { recursive: true });
+    mkdirSync(process.env.ONE_BRAIN_HOME, { recursive: true, mode: PRIVATE_DIR_MODE });
   });
 
   afterAll(async () => {

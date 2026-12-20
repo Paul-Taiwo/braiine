@@ -1,6 +1,6 @@
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, userInfo } from "node:os";
+import { dirname, join, relative, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { lock } from "proper-lockfile";
 
@@ -15,7 +15,6 @@ export type LocalConfig = {
   extraction: boolean;
   openaiApiKey: string | null;
   database: { port: number; password: string };
-  server: { port: number };
   migratedWith: string | null;
 };
 
@@ -28,6 +27,18 @@ const TOOK_OVER_MESSAGE = "Another one-brain command took over set-up. Run the c
 export const NO_SETUP_MESSAGE = "There is no local setup yet. Run: one-brain setup";
 const NEWER_CONFIG_MESSAGE = "This config was written by a newer one-brain. Update one-brain and try again.";
 const CONFIG_VERSION = 1;
+const RETIRED_SERVER_FIELD = "server";
+const SOCKET_FILE = "server.sock";
+const LINK_PROBE_FILE = "link-probe.sock";
+const MAX_SOCKET_PATH_BYTES = 103;
+const BIND_SUFFIX = ".s";
+const BIND_NAME = /^[1-9]\d*\.s$/;
+export const MAX_PID = 2_147_483_647;
+const GROUP_AND_OTHER_BITS = 0o077;
+const GROUP_AND_OTHER_WRITE = 0o022;
+const STICKY_BIT = 0o1000;
+const ROOT_UID = 0;
+const NO_FOLDER_THERE = ["ENOENT", "ENOTDIR", "EACCES", "ELOOP", "EINVAL"];
 
 const VECTORS_BY: Record<SearchMode, string> = {
   text: "deterministic",
@@ -43,8 +54,120 @@ export const SEARCH_MODE_LABELS: Record<SearchMode, string> = {
 
 type LockTiming = { stale?: number; update?: number };
 
+export class HomeRefusedError extends Error {}
+
+let checkedHome: { given: string; real: string } | null = null;
+
+function givenHome(): string {
+  return process.env.ONE_BRAIN_HOME || join(homedir(), ".one-brain");
+}
+
 export function homeDir(): string {
-  return process.env.ONE_BRAIN_HOME ?? join(homedir(), ".one-brain");
+  const given = givenHome();
+  if (checkedHome?.given === given) return checkedHome.real;
+  const home = resolve(given);
+  try {
+    const real = checkedRealHome(home);
+    checkedHome = { given, real };
+    return real;
+  } catch (error) {
+    if (error instanceof HomeRefusedError || !isSystemError(error)) throw error;
+    throw new HomeRefusedError(`One Brain cannot make or check its folder ${home}. The system says: ${error.message}`, { cause: error });
+  }
+}
+
+function checkedRealHome(home: string): string {
+  const nearest = nearestEntry(home);
+  try {
+    if (nearest !== home) createHome(home, nearest);
+    const real = realpathSync(home);
+    checkHome(real);
+    return real;
+  } catch (error) {
+    if (!isNoFolder(error)) throw error;
+    throw new HomeRefusedError(
+      nearest === home
+        ? `The One Brain folder ${home} does not lead to a folder you can open, so set ONE_BRAIN_HOME to a folder of your own.`
+        : `One Brain cannot make its folder inside ${nearest}, so set ONE_BRAIN_HOME to a folder of your own.`,
+      { cause: error },
+    );
+  }
+}
+
+function isSystemError(error: unknown): error is Error {
+  return error instanceof Error && "code" in error && typeof error.code === "string";
+}
+
+function isNoFolder(error: unknown): boolean {
+  return NO_FOLDER_THERE.some((code) => hasCode(error, code));
+}
+
+function isThere(path: string): boolean {
+  try {
+    return lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+  } catch (error) {
+    if (isNoFolder(error)) return false;
+    throw error;
+  }
+}
+
+function nearestEntry(path: string): string {
+  let entry = path;
+  while (!isThere(entry)) entry = dirname(entry);
+  return entry;
+}
+
+function createHome(home: string, nearest: string): void {
+  const me = userInfo().uid;
+  const real = realpathSync(nearest);
+  checkFolderAndParents(real, me);
+  checkSocketLength(join(real, relative(nearest, home)));
+  if (dirname(home) !== nearest) mkdirSync(dirname(home), { recursive: true, mode: PRIVATE_DIR_MODE });
+  try {
+    mkdirSync(home, { mode: PRIVATE_DIR_MODE });
+  } catch (error) {
+    if (!hasCode(error, "EEXIST")) throw error;
+  }
+  checkOwnPrivateFolder(home, me);
+}
+
+function othersCanChange(folder: string, me: number): boolean {
+  const stats = lstatSync(folder);
+  const openToOthers = (stats.mode & GROUP_AND_OTHER_WRITE) !== 0 && (stats.mode & STICKY_BIT) === 0;
+  return (stats.uid !== me && stats.uid !== ROOT_UID) || openToOthers;
+}
+
+function checkFolderAndParents(start: string, me: number): void {
+  for (let folder = start; ; folder = dirname(folder)) {
+    if (othersCanChange(folder, me)) {
+      throw new HomeRefusedError(`Other users can change the folder ${folder} that holds the One Brain folder, so set ONE_BRAIN_HOME to a folder outside it.`);
+    }
+    if (folder === dirname(folder)) return;
+  }
+}
+
+function checkSocketLength(home: string): void {
+  const longest = Math.max(Buffer.byteLength(join(home, SOCKET_FILE)), Buffer.byteLength(join(home, `${MAX_PID}${BIND_SUFFIX}`)));
+  if (longest > MAX_SOCKET_PATH_BYTES) {
+    throw new HomeRefusedError(`The socket paths in ${home} would be longer than ${MAX_SOCKET_PATH_BYTES} bytes, so set ONE_BRAIN_HOME to a shorter folder.`);
+  }
+}
+
+function checkOwnPrivateFolder(home: string, me: number): void {
+  const folder = lstatSync(home);
+  if (!folder.isDirectory() || folder.uid !== me) {
+    throw new HomeRefusedError(`The One Brain folder ${home} is not a folder of yours, so choose one of your own with ONE_BRAIN_HOME.`);
+  }
+  if ((folder.mode & GROUP_AND_OTHER_BITS) !== 0) {
+    throw new HomeRefusedError(`The One Brain folder ${home} must be private to you, so run: chmod 700 ${home}`);
+  }
+}
+
+function checkHome(home: string): void {
+  const me = userInfo().uid;
+  checkOwnPrivateFolder(home, me);
+  checkFolderAndParents(dirname(home), me);
+  checkSocketLength(home);
 }
 
 export const paths = {
@@ -57,6 +180,10 @@ export const paths = {
   logs: () => join(homeDir(), "logs"),
   lock: () => join(homeDir(), "setup.lock"),
   serverPid: () => join(homeDir(), "server.pid"),
+  serverSocket: () => join(homeDir(), SOCKET_FILE),
+  linkProbe: () => join(homeDir(), LINK_PROBE_FILE),
+  bindName: (pid: number) => join(homeDir(), `${pid}${BIND_SUFFIX}`),
+  bindNames: () => readdirSync(homeDir()).filter((name) => BIND_NAME.test(name)).map((name) => join(homeDir(), name)),
 };
 
 function ensurePrivateDir(dir: string): string {
@@ -117,11 +244,17 @@ export function readConfig(): LocalConfig | null {
   throw new Error(damagedConfigMessage());
 }
 
+function withoutRetiredFields(config: LocalConfig): LocalConfig {
+  const kept = { ...config };
+  Reflect.deleteProperty(kept, RETIRED_SERVER_FIELD);
+  return kept;
+}
+
 export function writeConfig(config: LocalConfig): void {
   ensureHome();
   const temp = `${paths.config()}.tmp`;
   try {
-    writeFileSync(temp, JSON.stringify(config, null, 2), { mode: PRIVATE_FILE_MODE });
+    writeFileSync(temp, JSON.stringify(withoutRetiredFields(config), null, 2), { mode: PRIVATE_FILE_MODE });
     renameSync(temp, paths.config());
   } catch (error) {
     rmSync(temp, { force: true });

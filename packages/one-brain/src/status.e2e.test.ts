@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { cli, createHarness, makeHome, queryDatabase, readSavedConfig, TEST_TIMEOUT_MS, type Home } from "./e2e-support.js";
+import { cli, createHarness, makeHome, queryDatabase, readSavedConfig, socketOf, TEST_TIMEOUT_MS, type Home } from "./e2e-support.js";
 import { findFreePort } from "./pg0.js";
 import { connectLines } from "./setup.js";
 
@@ -62,11 +62,10 @@ describe.skipIf(process.env.ONE_BRAIN_E2E !== "1")("the status, stop and bare co
     agent.stop();
     await agent.exit();
     stopHome(home);
-    const { server } = readSavedConfig(home);
     const result = run(home, ["status"]);
     expect(result.status).toBe(0);
     expect(databaseRunning(home)).toBe(false);
-    expect(await answersHealth(server.port)).toBe(false);
+    expect(await answersHealth(home)).toBe(false);
   }, TEST_TIMEOUT_MS);
 
   it("reports the database and server as stopped after stop, and running after an agent starts", async () => {
@@ -80,6 +79,7 @@ describe.skipIf(process.env.ONE_BRAIN_E2E !== "1")("the status, stop and bare co
     const stopped = run(home, ["stop"]);
     expect(stopped.status).toBe(0);
     expect(stopped.stdout.trim().split("\n")).toHaveLength(1);
+    expect(existsSync(socketOf(home))).toBe(false);
     const after = run(home, ["status"]).stdout;
     expect([stateOf(after, "The database"), stateOf(after, "The local server")]).toEqual(["stopped", "stopped"]);
   }, TEST_TIMEOUT_MS);

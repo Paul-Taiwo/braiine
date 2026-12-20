@@ -171,7 +171,7 @@ Nothing leaves your machine by default. With an OpenAI key, record text goes to 
 
 - A folder at `~/.one-brain`. Set `ONE_BRAIN_HOME` to put it somewhere else. It takes about 300 MB in text mode and about 700 MB with the built-in model (measured on macOS arm64, 2026-12-17).
 - Hook files in `~/.config/onebrain`, once your agent sets up auto-capture.
-- A database and a small local server. They keep running in the background until you run `one-brain stop`.
+- A database and a small local server. They keep running in the background until you run `one-brain stop`. The local server listens on a socket file in the One Brain folder and opens no network port.
 
 The first run needs the network and takes about a minute. Auto-capture needs `bash` and `curl`.
 

@@ -125,8 +125,9 @@ export async function main(argv: string[], platform: NodeJS.Platform, nodeVersio
 
 async function fail(error: unknown): Promise<never> {
   const { logError, redactSecrets } = await import("./error-log.js");
+  const { HomeRefusedError } = await import("./home.js");
   say([redactSecrets(error instanceof Error ? error.message : String(error))], process.stderr);
-  logError(CLI_LOG, error);
+  if (!(error instanceof HomeRefusedError)) logError(CLI_LOG, error);
   return process.exit(1);
 }
 

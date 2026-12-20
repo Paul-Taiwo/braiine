@@ -8,9 +8,29 @@ LOG_FILE="$HOME/.config/onebrain/hook.log"
 [ -n "\${HOOK_TOKEN:-}" ] && [ -n "\${MCP_URL:-}" ] || exit 0
 EVENT="$(cat)"
 [ -n "$EVENT" ] || exit 0
+HOOK_URL="\${MCP_URL%/mcp}/hook"
+SOCKET=""
+SOCKET_WAIT_SECONDS=8
 (
-  CODE=$(printf '%s' "$EVENT" | curl -sS -o /dev/null -w '%{http_code}' \\
-    -X POST "\${MCP_URL%/mcp}/hook" \\
+  case "$MCP_URL" in
+    unix:*)
+      SOCKET="\${MCP_URL#unix:}"
+      HOOK_URL="http://localhost/hook"
+      WAITED=0
+      if [ -d "\${SOCKET%/*}" ]; then
+        while [ ! -S "$SOCKET" ] && [ "$WAITED" -lt "$SOCKET_WAIT_SECONDS" ]; do
+          sleep 1
+          WAITED=$((WAITED + 1))
+        done
+      fi
+      if [ ! -S "$SOCKET" ] || [ ! -O "$SOCKET" ]; then
+        mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null
+        printf '[onebrain-hook %s] socket missing or not yours\\n' "$(date '+%H:%M:%S')" >> "$LOG_FILE" 2>/dev/null
+        exit 0
+      fi ;;
+  esac
+  CODE=$(printf '%s' "$EVENT" | curl -sS \${SOCKET:+--unix-socket "$SOCKET"} -o /dev/null -w '%{http_code}' \\
+    -X POST "$HOOK_URL" \\
     -H @<(builtin printf 'Authorization: Bearer %s' "$HOOK_TOKEN") \\
     -H "Content-Type: application/json" \\
     --data-binary @- --max-time 5 \\

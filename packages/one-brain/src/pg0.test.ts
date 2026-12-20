@@ -6,7 +6,7 @@ import { createServer as createTcpServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { paths } from "./home.js";
+import { ensureHome, paths } from "./home.js";
 import { detectLibc, ensurePg0, findFreePort, pg0AssetName, pg0Running, startPg0, stopPg0 } from "./pg0.js";
 import { installRuntime } from "./runtime.js";
 
@@ -97,6 +97,7 @@ describe("ensurePg0", () => {
   });
 
   it("starts again when an earlier download was interrupted", async () => {
+    ensureHome();
     mkdirSync(join(paths.pg0Bin(), ".."), { recursive: true });
     writeFileSync(`${paths.pg0Bin()}.download`, "half");
     await serve((_req, res) => res.end(fake));
@@ -139,6 +140,7 @@ describe("the database program", () => {
   function stand(info: object | string): void {
     dir = join(root, "stand");
     mkdirSync(dir, { recursive: true });
+    ensureHome();
     mkdirSync(join(paths.pg0Bin(), ".."), { recursive: true });
     writeFileSync(join(dir, "info.json"), typeof info === "string" ? info : JSON.stringify(info));
     writeFileSync(

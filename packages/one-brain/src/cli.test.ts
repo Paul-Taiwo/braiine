@@ -1,13 +1,21 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { main } from "./cli.js";
-import { paths } from "./home.js";
+import { ensureHome, NO_SETUP_MESSAGE, paths } from "./home.js";
 
 const WINDOWS_MESSAGE = "Windows is not supported yet";
 const NODE = "22.12.0";
 const OLD_NODE = "20.11.1";
+const PRIVATE_DIR_MODE = 0o700;
+const LOOSE_MODE = 0o755;
+const SCRIPT_MODE = 0o755;
+const PERMISSION_BITS = 0o777;
+const WORD_BREAK = /[\s,]+/;
+const OVERLONG_NAME_BYTES = 300;
+const COMMAND_LIMIT_MS = 30_000;
 
 const mocks = vi.hoisted(() => ({
   ensureReady: vi.fn(),
@@ -97,6 +105,7 @@ describe("the command dispatch", () => {
   });
 
   function addPg0(): void {
+    ensureHome();
     mkdirSync(join(paths.pg0Bin(), ".."), { recursive: true });
     writeFileSync(paths.pg0Bin(), "");
   }
@@ -115,6 +124,73 @@ describe("the command dispatch", () => {
   it("never prints the setting-up line from mcp", async () => {
     await expect(main(["mcp"], "linux", NODE)).rejects.toThrow("stopped before the work");
     expect(out).toBe("");
+  });
+
+  function runCommand(command: string, home: string) {
+    return spawnSync(process.execPath, ["--import", "tsx", join(__dirname, "cli.ts"), command], {
+      env: { ...process.env, ONE_BRAIN_HOME: home },
+      input: "",
+      encoding: "utf8",
+      timeout: COMMAND_LIMIT_MS,
+    });
+  }
+
+  it("prints a refused home as one plain line and exits non-zero, for every command", () => {
+    const loose = join(root, "loose");
+    const ran = join(root, "pg0-ran");
+    mkdirSync(join(loose, "bin"), { recursive: true, mode: PRIVATE_DIR_MODE });
+    writeFileSync(join(loose, "bin", "pg0"), `#!/bin/sh\ntouch ${JSON.stringify(ran)}\nexit 1\n`, { mode: SCRIPT_MODE });
+    chmodSync(loose, LOOSE_MODE);
+    const link = join(root, "link-loose");
+    symlinkSync(loose, link);
+    for (const command of ["setup", "mcp", "status", "stop", "serve"]) {
+      const run = runCommand(command, link);
+      expect(run.status, command).toBe(1);
+      expect(run.stderr.trim().split("\n"), command).toEqual([expect.stringContaining(realpathSync(loose))]);
+    }
+    expect(existsSync(ran)).toBe(false);
+  });
+
+  it("prints a home path that cannot lead to a folder as one plain line and exits non-zero", () => {
+    const file = join(root, "file");
+    writeFileSync(file, "");
+    const dangling = join(root, "dangling");
+    symlinkSync(join(root, "missing"), dangling);
+    for (const [home, named] of [[join(file, "home"), file], [dangling, dangling]] as const) {
+      for (const command of ["status", "stop"]) {
+        const run = runCommand(command, home);
+        expect(run.status, `${command} ${home}`).toBe(1);
+        const lines = run.stderr.trim().split("\n");
+        expect(lines, `${command} ${home}`).toHaveLength(1);
+        expect(lines[0]?.split(WORD_BREAK), `${command} ${home}`).toContain(named);
+      }
+    }
+  });
+
+  it("prints a home the system cannot make or check as one plain line with the system's reason, and exits non-zero", () => {
+    const home = join(root, "x".repeat(OVERLONG_NAME_BYTES));
+    for (const command of ["status", "stop"]) {
+      const run = runCommand(command, home);
+      expect(run.status, command).toBe(1);
+      expect(run.stderr.trim().split("\n"), command).toEqual([expect.stringContaining("ENAMETOOLONG")]);
+      expect(run.stderr, command).toContain(home);
+    }
+  });
+
+  it("answers status, stop and serve with no setup as before, and leaves a private home behind", () => {
+    const expected = [
+      { command: "status", status: 0, stdout: [NO_SETUP_MESSAGE], stderr: [""] },
+      { command: "stop", status: 0, stdout: [expect.stringMatching(/\S/)], stderr: [""] },
+      { command: "serve", status: 1, stdout: [""], stderr: [NO_SETUP_MESSAGE] },
+    ];
+    for (const { command, status, stdout, stderr } of expected) {
+      const home = join(root, `fresh-${command}`);
+      const run = runCommand(command, home);
+      expect(run.status, command).toBe(status);
+      expect(run.stdout.trim().split("\n"), command).toEqual(stdout);
+      expect(run.stderr.trim().split("\n"), command).toEqual(stderr);
+      expect(statSync(home).mode & PERMISSION_BITS, command).toBe(PRIVATE_DIR_MODE);
+    }
   });
 
   it("runs prepare while holding the set-up lock", async () => {

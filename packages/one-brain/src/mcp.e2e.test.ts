@@ -1,10 +1,10 @@
 import { spawn, spawnSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { cli, createHarness, makeHome, readSavedConfig, TEST_TIMEOUT_MS } from "./e2e-support.js";
+import { cli, createHarness, makeHome, readSavedConfig, socketOf, TEST_TIMEOUT_MS } from "./e2e-support.js";
 
 const QUEUE_WAIT_MS = 2000;
 const STAND_IN_SCRIPT = `const http = require("node:http");
@@ -12,7 +12,7 @@ process.on("SIGTERM", () => {});
 http.createServer((request, response) => {
   response.setHeader("content-type", "application/json");
   response.end(JSON.stringify(request.url === "/pid" ? { pid: process.pid } : { ok: true, name: "one-brain-mcp" }));
-}).listen(Number(process.argv[1]), "127.0.0.1");`;
+}).listen(process.argv[1]);`;
 
 describe.skipIf(process.env.ONE_BRAIN_E2E !== "1")("the mcp command", () => {
   const harness = createHarness();
@@ -67,11 +67,11 @@ describe.skipIf(process.env.ONE_BRAIN_E2E !== "1")("the mcp command", () => {
     await first.initialize();
     await first.write("fact-1");
     first.stop();
-    const { server } = readSavedConfig(home);
-    expect(await answersHealth(server.port)).toBe(true);
+    expect(await answersHealth(home)).toBe(true);
     expect(databaseRunning(home)).toBe(true);
     stopHome(home);
-    expect(await answersHealth(server.port)).toBe(false);
+    expect(await answersHealth(home)).toBe(false);
+    expect(existsSync(socketOf(home))).toBe(false);
     expect(databaseRunning(home)).toBe(false);
     const second = start(home);
     await second.initialize();
@@ -132,12 +132,12 @@ describe.skipIf(process.env.ONE_BRAIN_E2E !== "1")("the mcp command", () => {
     expect(names.filter((name) => /skill|artifact/.test(name))).toEqual([]);
   }, TEST_TIMEOUT_MS);
 
-  it("returns a hook address on 127.0.0.1 from brain_setup_capture", async () => {
+  it("returns the socket in the home folder as the hook address from brain_setup_capture", async () => {
     const home = seeded();
     const agent = start(home);
     await agent.initialize();
     const output = JSON.parse(await agent.call("brain_setup_capture", { host: "claude-code" })) as { mcpUrl: string };
-    expect(output.mcpUrl.startsWith("http://127.0.0.1:")).toBe(true);
+    expect(output.mcpUrl).toBe(`unix:${socketOf(home)}`);
   }, TEST_TIMEOUT_MS);
 
   it("stops the database and exits 1 when the local server will not stop", async () => {
@@ -146,11 +146,10 @@ describe.skipIf(process.env.ONE_BRAIN_E2E !== "1")("the mcp command", () => {
     await first.initialize();
     first.stop();
     stopHome(home);
-    const { server } = readSavedConfig(home);
-    const standIn = spawn(process.execPath, ["-e", STAND_IN_SCRIPT, String(server.port)], { stdio: "ignore" });
+    const standIn = spawn(process.execPath, ["-e", STAND_IN_SCRIPT, socketOf(home)], { stdio: "ignore" });
     spawned.push(standIn);
     writeFileSync(join(home.home, "server.pid"), String(standIn.pid));
-    await waitFor(() => answersHealth(server.port));
+    await waitFor(() => answersHealth(home));
     const second = start(home);
     await second.initialize();
     expect(databaseRunning(home)).toBe(true);
@@ -178,6 +177,6 @@ describe.skipIf(process.env.ONE_BRAIN_E2E !== "1")("the mcp command", () => {
       stdio: "ignore",
     });
     spawned.push(child);
-    await waitFor(() => answersHealth(config.server.port));
+    await waitFor(() => answersHealth(home));
   }, TEST_TIMEOUT_MS);
 });

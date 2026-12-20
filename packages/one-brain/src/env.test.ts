@@ -1,9 +1,8 @@
-import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { applyEnv, buildEnv, embedToken, reloadConfig } from "./env.js";
+import { applyEnv, buildEnv, reloadConfig } from "./env.js";
 import { paths, vectorsByFor, writeConfig, type LocalConfig, type SearchMode } from "./home.js";
 
 function config(overrides: Partial<LocalConfig> = {}, mode: SearchMode = "text"): LocalConfig {
@@ -16,7 +15,6 @@ function config(overrides: Partial<LocalConfig> = {}, mode: SearchMode = "text")
     extraction: false,
     openaiApiKey: "sk-local",
     database: { port: 54329, password: "secret" },
-    server: { port: 8787 },
     migratedWith: null,
     ...overrides,
   };
@@ -37,7 +35,27 @@ const FOREIGN = {
   MCP_DEFAULT_ROLES: "admin",
 };
 
+let envHome = "";
+let homeBefore: string | undefined;
+
+beforeEach(() => {
+  homeBefore = process.env.ONE_BRAIN_HOME;
+  envHome = mkdtempSync(join(tmpdir(), "ob-env-"));
+  process.env.ONE_BRAIN_HOME = envHome;
+});
+
+afterEach(() => {
+  if (homeBefore === undefined) delete process.env.ONE_BRAIN_HOME;
+  else process.env.ONE_BRAIN_HOME = homeBefore;
+  rmSync(envHome, { recursive: true, force: true });
+});
+
 describe("buildEnv", () => {
+  it("puts the absolute real socket path in the MCP URL when ONE_BRAIN_HOME is relative", () => {
+    process.env.ONE_BRAIN_HOME = relative(process.cwd(), envHome);
+    expect(buildEnv(config(), {}).ONE_BRAIN_MCP_URL).toBe(`unix:${join(realpathSync(envHome), "server.sock")}`);
+  });
+
   it("ignores a DATABASE_URL, OPENAI_API_KEY, OPENAI_BASE_URL, REDIS_URL, JWT_SECRET, STORAGE_BUCKET and EMBEDDING_PROVIDER from the person's shell", () => {
     const env = buildEnv(config(), { ...FOREIGN, PATH: "/usr/bin" });
     expect(env.DATABASE_URL).toBe("postgresql://onebrain:secret@127.0.0.1:54329/onebrain?connection_limit=3");
@@ -91,7 +109,7 @@ describe("buildEnv", () => {
     expect(local.ONE_BRAIN_MCP_SUB).toBe("user-1");
     expect(local.ONE_BRAIN_MCP_TENANT_ID).toBe("tenant-1");
     expect(local.ONE_BRAIN_MCP_ROLES).toBe("owner");
-    expect(local.ONE_BRAIN_MCP_URL).toBe("http://127.0.0.1:8787/mcp");
+    expect(local.ONE_BRAIN_MCP_URL).toBe(`unix:${paths.serverSocket()}`);
     expect(local.ONE_BRAIN_EMBED_RUNTIME).toBeTruthy();
     expect(local.ONE_BRAIN_EMBED_MODELS).toBeTruthy();
     expect(buildEnv(config({}, "text"), {}).ONE_BRAIN_EMBED_RUNTIME).toBeUndefined();
@@ -115,26 +133,22 @@ describe("buildEnv", () => {
   });
 });
 
-const EMBED_KEYS = ["LOCAL_EMBEDDING_URL", "LOCAL_EMBEDDING_TOKEN"] as const;
-const PARENT_WITH_EMBED = { LOCAL_EMBEDDING_URL: "http://127.0.0.1:1/embed", LOCAL_EMBEDDING_TOKEN: "stale" };
+const EMBED_KEYS = ["LOCAL_EMBEDDING_SOCKET", "LOCAL_EMBEDDING_URL", "LOCAL_EMBEDDING_TOKEN"] as const;
+const OLD_EMBED_KEYS = ["LOCAL_EMBEDDING_URL", "LOCAL_EMBEDDING_TOKEN"] as const;
+const PARENT_WITH_EMBED = { LOCAL_EMBEDDING_SOCKET: "/tmp/other.sock", LOCAL_EMBEDDING_URL: "http://127.0.0.1:1/embed", LOCAL_EMBEDDING_TOKEN: "stale" };
 
 describe("embedding through the local server", () => {
-  it("hashes the database password into the token", () => {
-    expect(embedToken("secret")).toBe(createHash("sha256").update("embed:secret").digest("hex"));
-    expect(embedToken("secret")).not.toBe(embedToken("other"));
-  });
-
-  it("never gives the server the url or token, even from a parent that has them", () => {
+  it("never gives the server the embed socket, even from a parent that has it", () => {
     for (const mode of ["text", "local", "openai"] as const) {
       const env = buildEnv(config({}, mode), { ...PARENT_WITH_EMBED });
       for (const key of EMBED_KEYS) expect(env[key]).toBeUndefined();
     }
   });
 
-  it("gives an agent the url and token in local mode only", () => {
+  it("gives an agent the embed socket in local mode only, and never the old url or token", () => {
     const local = buildEnv(config({}, "local"), { ...PARENT_WITH_EMBED }, true);
-    expect(local.LOCAL_EMBEDDING_URL).toBe("http://127.0.0.1:8787/embed");
-    expect(local.LOCAL_EMBEDDING_TOKEN).toBe(embedToken("secret"));
+    expect(local.LOCAL_EMBEDDING_SOCKET).toBe(paths.serverSocket());
+    for (const key of OLD_EMBED_KEYS) expect(local[key]).toBeUndefined();
     for (const mode of ["text", "openai"] as const) {
       const env = buildEnv(config({}, mode), { ...PARENT_WITH_EMBED }, true);
       for (const key of EMBED_KEYS) expect(env[key]).toBeUndefined();
@@ -145,7 +159,7 @@ describe("embedding through the local server", () => {
     const saved = { ...process.env };
     try {
       applyEnv(config({}, "local"), true);
-      expect(process.env.LOCAL_EMBEDDING_URL).toBe("http://127.0.0.1:8787/embed");
+      expect(process.env.LOCAL_EMBEDDING_SOCKET).toBe(paths.serverSocket());
       applyEnv(config({}, "local"));
       for (const key of EMBED_KEYS) expect(process.env[key]).toBeUndefined();
     } finally {
@@ -221,13 +235,14 @@ describe("reloadConfig", () => {
     expect(written).toHaveBeenCalledTimes(1);
   });
 
-  it("an agent's reload follows a changed server port and a server's reload never adds the keys", () => {
+  it("an agent's reload follows a changed search mode and a server's reload never adds the keys", () => {
     writeConfig(config({}, "local"));
     reloadConfig(true);
-    expect(process.env.LOCAL_EMBEDDING_URL).toBe("http://127.0.0.1:8787/embed");
-    writeConfig(config({ server: { port: 9001 } }, "local"));
+    expect(process.env.LOCAL_EMBEDDING_SOCKET).toBe(paths.serverSocket());
+    writeConfig(config({}, "text"));
     reloadConfig(true);
-    expect(process.env.LOCAL_EMBEDDING_URL).toBe("http://127.0.0.1:9001/embed");
+    for (const key of EMBED_KEYS) expect(process.env[key]).toBeUndefined();
+    writeConfig(config({}, "local"));
     reloadConfig();
     for (const key of EMBED_KEYS) expect(process.env[key]).toBeUndefined();
   });

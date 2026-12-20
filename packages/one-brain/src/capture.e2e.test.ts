@@ -1,11 +1,11 @@
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { connect, createServer, type AddressInfo, type Socket } from "node:net";
-import { networkInterfaces } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { cli, createHarness, makeHome, queryDatabase, readSavedConfig, TEST_TIMEOUT_MS, type Agent, type Home } from "./e2e-support.js";
+import { cli, createHarness, makeHome, queryDatabase, readSavedConfig, socketOf, TEST_TIMEOUT_MS, type Agent, type Home } from "./e2e-support.js";
+import { askSocket } from "./test-support.js";
 
 const LOOPBACK = "127.0.0.1";
 const HOOK_BUDGET_MS = 100;
@@ -15,9 +15,9 @@ const BULK_EVENT_COUNT = 30;
 const LATE_START_MS = 1000;
 const SWEEP_MS = "500";
 const SWEEP_SETTLE_MS = 3000;
-const CONNECT_TIMEOUT_MS = 1500;
 const OPENAI_HOST = "api.openai.com";
 const PROBE_HOST = "probe.invalid";
+const LSOF_LINUX_TYPE_NOTE = / type=.*$/;
 const OUTBOX_STATE_SQL = `select count(*) filter (where status in ('pending', 'dispatching'))::int as open, count(*) filter (where status = 'sent')::int as sent from continuity_outbox where queue_name = 'vector-index'`;
 const FAKE_DECISION = { title: "We deploy the API to Railway", rationale: "It is the cheapest option we tried" };
 const PRELOAD = `const { appendFileSync } = require("node:fs");
@@ -86,34 +86,20 @@ function fetchedHosts(home: Home, pid: number): string[] {
   return readFileSync(join(home.root, "fetch", `hosts-${pid}.txt`), "utf8").split("\n").filter((line) => line.length > 0);
 }
 
-function listeningAddresses(pid: number): string[] {
-  const output = execFileSync("lsof", ["-nP", "-a", "-p", String(pid), "-iTCP", "-sTCP:LISTEN", "-Fn"], { encoding: "utf8" });
-  return output.split("\n").filter((line) => line.startsWith("n")).map((line) => line.slice(1));
+function openFiles(pid: number, selection: string[]): string[] {
+  const output = spawnSync("lsof", ["-nP", "-a", "-p", String(pid), ...selection, "-Fn"], { encoding: "utf8" }).stdout;
+  return output.split("\n").filter((line) => line.startsWith("n")).map((line) => line.slice(1).replace(LSOF_LINUX_TYPE_NOTE, ""));
 }
 
-function reaches(host: string, port: number): Promise<boolean> {
+function socketOpen(home: Home): Promise<boolean> {
   return new Promise((resolveConnect) => {
-    const socket: Socket = connect({ host, port, timeout: CONNECT_TIMEOUT_MS });
+    const socket: Socket = connect(socketOf(home));
     socket.once("connect", () => {
       socket.destroy();
       resolveConnect(true);
     });
-    socket.once("timeout", () => {
-      socket.destroy();
-      resolveConnect(false);
-    });
     socket.once("error", () => resolveConnect(false));
   });
-}
-
-function portOpen(port: number): Promise<boolean> {
-  return reaches(LOOPBACK, port);
-}
-
-function lanAddress(): string | undefined {
-  return Object.values(networkInterfaces())
-    .flat()
-    .find((entry) => entry !== undefined && entry.family === "IPv4" && !entry.internal)?.address;
 }
 
 describe.skipIf(process.env.ONE_BRAIN_E2E !== "1")("capture", () => {
@@ -130,6 +116,7 @@ describe.skipIf(process.env.ONE_BRAIN_E2E !== "1")("capture", () => {
 
   async function installCapture(home: Home, agent: Agent): Promise<Installed> {
     const output = JSON.parse(await agent.call("brain_setup_capture", { host: "claude-code" })) as SetupOutput;
+    expect(output.mcpUrl).toBe(`unix:${socketOf(home)}`);
     mkdirSync(userDir(home), { recursive: true });
     const script = join(userDir(home), "onebrain-hook.sh");
     const credentials = join(userDir(home), "credentials-claude-code");
@@ -157,19 +144,19 @@ describe.skipIf(process.env.ONE_BRAIN_E2E !== "1")("capture", () => {
     Object.assign(home.env, { NODE_OPTIONS: `--require ${preload}`, ONE_BRAIN_TEST_FETCH_DIR: fetchDir, ...extraEnv });
   }
 
-  async function silentListener(): Promise<number> {
+  async function silentListener(home: Home): Promise<string> {
+    const path = join(home.root, "silent.sock");
     const silent = createServer((socket) => held.push(socket));
     sockets.push(silent);
-    await new Promise<void>((resolveListen) => silent.listen(0, LOOPBACK, resolveListen));
-    return (silent.address() as AddressInfo).port;
+    await new Promise<void>((resolveListen) => silent.listen(path, resolveListen));
+    return path;
   }
 
   async function stopServerOnly(home: Home, agent: Agent): Promise<void> {
     agent.stop();
     await agent.exit();
-    const { server } = readSavedConfig(home);
     process.kill(serverPid(home), "SIGTERM");
-    await waitFor(async () => !(await portOpen(server.port)));
+    await waitFor(async () => !(await socketOpen(home)));
   }
 
   it("stores hook events with only a stdio agent connected", async () => {
@@ -188,9 +175,9 @@ describe.skipIf(process.env.ONE_BRAIN_E2E !== "1")("capture", () => {
     const { agent, installed } = await startAgentWithCapture(home);
     const times = { up: [] as number[], stopped: [] as number[], silent: [] as number[] };
     for (let run = 0; run < TIMING_RUNS; run += 1) times.up.push(await fireHook(installed, home, hookEvent(run)));
-    const silentPort = await silentListener();
+    const silentSocket = await silentListener(home);
     const silentCredentials = join(userDir(home), "credentials-silent");
-    writeFileSync(silentCredentials, `HOOK_TOKEN=${installed.token}\nMCP_URL=http://${LOOPBACK}:${silentPort}/mcp\n`);
+    writeFileSync(silentCredentials, `HOOK_TOKEN=${installed.token}\nMCP_URL=unix:${silentSocket}\n`);
     for (let run = 0; run < TIMING_RUNS; run += 1) times.silent.push(await fireHook(installed, home, hookEvent(run), {}, silentCredentials));
     agent.stop();
     await agent.exit();
@@ -207,14 +194,13 @@ describe.skipIf(process.env.ONE_BRAIN_E2E !== "1")("capture", () => {
     const home = seeded();
     const { agent, installed } = await startAgentWithCapture(home);
     await stopServerOnly(home, agent);
-    const { server } = readSavedConfig(home);
     const firedAt = performance.now();
     await fireHook(installed, home, hookEvent(0));
     await new Promise((resolveWait) => setTimeout(resolveWait, LATE_START_MS));
-    expect(await portOpen(server.port)).toBe(false);
+    expect(await socketOpen(home)).toBe(false);
     const child = spawn(process.execPath, [cli, "serve"], { env: home.env, stdio: "ignore" });
     spawned.push(child);
-    await waitFor(() => portOpen(server.port));
+    await waitFor(() => socketOpen(home));
     expect(performance.now() - firedAt).toBeGreaterThanOrEqual(LATE_START_MS);
     await waitForRows(home, 1);
     expect(hookRows(home)).toBe(1);
@@ -292,29 +278,21 @@ describe.skipIf(process.env.ONE_BRAIN_E2E !== "1")("capture", () => {
     expect(log).not.toMatch(/flush failed|queue run failed|40P01|deadlock/i);
   }, TEST_TIMEOUT_MS);
 
-  it("cannot be reached from another address", async () => {
+  it("listens on the socket in the home folder and opens no network port", async () => {
     const home = seeded();
     const agent = start(home);
     await agent.initialize();
-    const { server } = readSavedConfig(home);
-    expect(listeningAddresses(serverPid(home))).toEqual([`${LOOPBACK}:${server.port}`]);
-    const lan = lanAddress();
-    if (lan === undefined) console.info("This machine has no non-loopback IPv4 address, so the connect-from-another-address check was skipped.");
-    else {
-      const open = createServer();
-      sockets.push(open);
-      await new Promise<void>((resolveListen) => open.listen(0, "0.0.0.0", resolveListen));
-      expect(await reaches(lan, (open.address() as AddressInfo).port)).toBe(true);
-      expect(await reaches(lan, server.port)).toBe(false);
-    }
+    const pid = serverPid(home);
+    expect(openFiles(pid, ["-U"])).toContain(join(dirname(socketOf(home)), `${pid}.s`));
+    expect(openFiles(pid, ["-iTCP", "-sTCP:LISTEN"])).toEqual([]);
+    expect(openFiles(pid, ["-iUDP"])).toEqual([]);
   }, TEST_TIMEOUT_MS);
 
   it("refuses a hook request with no token or a revoked token, and stores nothing", async () => {
     const home = seeded();
     const { installed } = await startAgentWithCapture(home);
-    const hookUrl = `${installed.mcpUrl.replace(/\/mcp$/, "")}/hook`;
     const post = async (token: string | undefined) =>
-      (await fetch(hookUrl, {
+      (await askSocket(socketOf(home), "/hook", {
         method: "POST",
         headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
         body: JSON.stringify(hookEvent(0, "CaptureE2e")),

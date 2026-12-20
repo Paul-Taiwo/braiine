@@ -10,15 +10,7 @@ const WORKSPACE_NAME = "Local workspace";
 const OWNER_ROLE = "owner";
 const PASSWORD_BYTES = 24;
 
-async function freePortOtherThan(taken: number): Promise<number> {
-  for (;;) {
-    const port = await findFreePort();
-    if (port !== taken) return port;
-  }
-}
-
 async function newConfig(): Promise<LocalConfig> {
-  const databasePort = await findFreePort();
   return {
     version: 1,
     email: null,
@@ -27,8 +19,7 @@ async function newConfig(): Promise<LocalConfig> {
     search: { mode: "text", vectorsBy: vectorsByFor("text"), generation: 1 },
     extraction: false,
     openaiApiKey: null,
-    database: { port: databasePort, password: randomBytes(PASSWORD_BYTES).toString("hex") },
-    server: { port: await freePortOtherThan(databasePort) },
+    database: { port: await findFreePort(), password: randomBytes(PASSWORD_BYTES).toString("hex") },
     migratedWith: null,
   };
 }

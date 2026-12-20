@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { watchFile } from "node:fs";
 import { logLine } from "./error-log.js";
 import { paths, readConfig, type LocalConfig, type SearchMode } from "./home.js";
@@ -20,6 +19,7 @@ const REMOVED_KEYS = [
   "OPENAI_INGEST_MODEL",
   "OPENAI_CAPTURE_MODEL",
   "LOCAL_EMBEDDING_MODEL",
+  "LOCAL_EMBEDDING_SOCKET",
   "LOCAL_EMBEDDING_URL",
   "LOCAL_EMBEDDING_TOKEN",
   "EMBEDDING_DIM",
@@ -44,10 +44,6 @@ export function databaseUrl(config: LocalConfig): string {
   return `postgresql://${DATABASE_USER}:${encodeURIComponent(password)}@127.0.0.1:${port}/${DATABASE_NAME}?connection_limit=${CONNECTION_LIMIT}`;
 }
 
-export function embedToken(password: string): string {
-  return createHash("sha256").update(`embed:${password}`).digest("hex");
-}
-
 export function buildEnv(config: LocalConfig, base: NodeJS.ProcessEnv, forAgent = false): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...base };
   for (const key of REMOVED_KEYS) delete env[key];
@@ -58,16 +54,13 @@ export function buildEnv(config: LocalConfig, base: NodeJS.ProcessEnv, forAgent 
   env.ONE_BRAIN_MCP_TENANT_ID = config.tenantId;
   env.ONE_BRAIN_MCP_ROLES = LOCAL_ROLES;
   env.ONE_BRAIN_MCP_SCOPES = LOCAL_SCOPES;
-  env.ONE_BRAIN_MCP_URL = `http://127.0.0.1:${config.server.port}/mcp`;
+  env.ONE_BRAIN_MCP_URL = `unix:${paths.serverSocket()}`;
   env.ONE_BRAIN_PRISMA_RUNTIME = paths.prismaRuntime();
   env.EMBEDDING_PROVIDER = EMBEDDING_PROVIDERS[config.search.mode];
   if (config.search.mode === "local") {
     env.ONE_BRAIN_EMBED_RUNTIME = paths.embedRuntime();
     env.ONE_BRAIN_EMBED_MODELS = paths.models();
-    if (forAgent) {
-      env.LOCAL_EMBEDDING_URL = `http://127.0.0.1:${config.server.port}/embed`;
-      env.LOCAL_EMBEDDING_TOKEN = embedToken(config.database.password);
-    }
+    if (forAgent) env.LOCAL_EMBEDDING_SOCKET = paths.serverSocket();
   }
   if ((config.search.mode === "openai" || config.extraction) && config.openaiApiKey) {
     env.OPENAI_API_KEY = config.openaiApiKey;

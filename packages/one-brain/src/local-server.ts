@@ -1,28 +1,27 @@
 import { spawn } from "node:child_process";
-import { closeSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { createServer as createHttpServer, type Server } from "node:http";
-import { homedir } from "node:os";
+import { closeSync, linkSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer as createHttpServer, request, type IncomingMessage, type Server } from "node:http";
+import { connect, createServer as createNetServer } from "node:net";
 import { join } from "node:path";
+import { json } from "node:stream/consumers";
 import { setTimeout as sleep } from "node:timers/promises";
-import { applyEnv, buildEnv, embedToken, watchConfig } from "./env.js";
+import { applyEnv, buildEnv, watchConfig } from "./env.js";
 import { handleEmbed } from "./embed-route.js";
 import { logLine } from "./error-log.js";
-import { ensureHome, ensureLogs, paths, PRIVATE_FILE_MODE, readConfig, withLock, writeConfig, type LocalConfig } from "./home.js";
-import { canBind, findFreePort } from "./pg0.js";
+import { ensureHome, ensureLogs, HomeRefusedError, homeDir, MAX_PID, paths, PRIVATE_FILE_MODE, readConfig, withLock, type LocalConfig } from "./home.js";
 
-const LOOPBACK = "127.0.0.1";
 const SERVER_NAME = "one-brain-mcp";
 const QUEUE_INTERVAL_MS = 250;
 const QUEUE_BATCH = 256;
 const HEALTH_TIMEOUT_MS = 1000;
 const START_TIMEOUT_MS = 15_000;
+const LIVE_PID_WAIT_MS = 5000;
 const STOP_TIMEOUT_MS = 5000;
 const POLL_MS = 100;
-const CREDENTIALS_PREFIX = "credentials-";
-const LOCAL_URL_PREFIX = `http://${LOOPBACK}:`;
-const MCP_URL_LINE = /^MCP_URL=(.*?)(\r?)$/;
 const PLAIN_PID = /^[1-9]\d*$/;
-const MAX_PID = 2_147_483_647;
+const PID_PATH = "/pid";
+const NOTHING_LISTENING = ["ECONNREFUSED", "ENOENT"];
+const NO_HARD_LINKS = ["EPERM", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "ENOSYS"];
 const NOT_STOPPED_MESSAGE = "The local server could not be stopped.";
 const STILL_RUNNING_MESSAGE = "The local server did not stop within 5 seconds.";
 const NO_SCRIPT_MESSAGE = "Cannot start the local server in the background: this process has no script path.";
@@ -41,13 +40,13 @@ function logEmbedFailure(error: unknown): void {
   logLine(SERVER_LOG, `embed request failed: ${error instanceof Error ? error.message : String(error)}`);
 }
 
+function codeOf(error: unknown): unknown {
+  return error instanceof Error && "code" in error ? error.code : undefined;
+}
+
 type DrainVectorOutbox = typeof import("@one-brain/continuity-writes").drainVectorOutbox;
 
-type QueueTimer = { stop: () => Promise<void> };
-
-const queueTimers = new WeakMap<Server, QueueTimer>();
-
-function startQueueTimer(tenantId: string, drainVectorOutbox: DrainVectorOutbox): QueueTimer {
+function startQueueTimer(tenantId: string, drainVectorOutbox: DrainVectorOutbox): () => void {
   let current: Promise<void> | null = null;
   const timer = setInterval(() => {
     if (current) return;
@@ -58,112 +57,132 @@ function startQueueTimer(tenantId: string, drainVectorOutbox: DrainVectorOutbox)
       })
       .catch(logQueueFailure);
   }, QUEUE_INTERVAL_MS);
-  return {
-    stop: async () => {
-      clearInterval(timer);
-      await current;
-    },
+  return () => clearInterval(timer);
+}
+
+function removerOf(socket: string): () => void {
+  const { dev, ino } = statSync(socket);
+  return () => {
+    const now = statSync(socket, { throwIfNoEntry: false });
+    if (now !== undefined && now.dev === dev && now.ino === ino) rmSync(socket);
   };
 }
 
-function isPidRequest(url: string | undefined): boolean {
-  return url === "/pid";
+function publish(bound: string, socket: string): void {
+  try {
+    linkSync(bound, socket);
+  } catch (error) {
+    if (!NO_HARD_LINKS.includes(String(codeOf(error)))) throw error;
+    throw new HomeRefusedError(
+      `The One Brain folder ${homeDir()} is on a file system that cannot hard-link its socket, so set ONE_BRAIN_HOME to a folder on a local disk.`,
+      { cause: error },
+    );
+  }
+  rmSync(bound);
 }
 
-function isEmbedRequest(url: string | undefined): boolean {
-  return url === "/embed";
+async function checkHardLinks(): Promise<void> {
+  const bound = paths.bindName(process.pid);
+  const linked = paths.linkProbe();
+  const probe = createNetServer();
+  await new Promise<void>((resolve, reject) => {
+    probe.once("error", reject);
+    probe.listen(bound, resolve);
+  });
+  try {
+    rmSync(linked, { force: true });
+    publish(bound, linked);
+    rmSync(linked);
+  } finally {
+    probe.close();
+  }
 }
 
-export async function startLocalServer(port: number, tenantId: string, token: string): Promise<Server> {
+export async function startLocalServer(tenantId: string): Promise<() => void> {
+  ensureHome();
+  const socket = paths.serverSocket();
+  const bound = paths.bindName(process.pid);
+  rmSync(bound, { force: true });
   const { createHttpApp } = await import("@one-brain/mcp-server/http");
   const { drainVectorOutbox } = await import("@one-brain/continuity-writes");
   const app = createHttpApp({ hookTokenOnly: true });
   const server = await new Promise<Server>((resolve, reject) => {
-    const listener = createHttpServer((request, response) => {
-      if (isPidRequest(request.url)) {
+    const listener = createHttpServer((incoming, response) => {
+      if (incoming.url === PID_PATH) {
         response.writeHead(200, { "content-type": "application/json" });
         response.end(JSON.stringify({ pid: process.pid }));
         return;
       }
-      if (isEmbedRequest(request.url)) {
-        handleEmbed(request, response, token).catch(logEmbedFailure);
+      if (incoming.url === "/embed") {
+        handleEmbed(incoming, response).catch(logEmbedFailure);
         return;
       }
-      app(request, response);
+      app(incoming, response);
     });
     listener.once("error", reject);
-    listener.listen(port, LOOPBACK, () => resolve(listener));
+    listener.listen(bound, () => resolve(listener));
   });
-  const queue = startQueueTimer(tenantId, drainVectorOutbox);
-  queueTimers.set(server, queue);
-  server.once("close", () => void queue.stop());
-  return server;
-}
-
-export async function closeLocalServer(server: Server): Promise<void> {
-  if (!server.listening) return;
-  await queueTimers.get(server)?.stop();
-  await new Promise<void>((resolve) => {
-    server.close(() => resolve());
-    server.closeAllConnections();
-  });
-}
-
-export async function serve(config: LocalConfig): Promise<Server> {
-  applyEnv(config);
-  watchConfig();
-  const server = await startLocalServer(config.server.port, config.tenantId, embedToken(config.database.password));
-  ensureHome();
-  writeFileSync(paths.serverPid(), String(process.pid), { mode: PRIVATE_FILE_MODE });
-  server.once("close", () => rmSync(paths.serverPid(), { force: true }));
-  return server;
-}
-
-export async function serverRunning(port: number): Promise<boolean> {
   try {
-    const response = await fetch(`http://${LOOPBACK}:${port}/healthz`, { signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS) });
-    const body: unknown = await response.json();
-    return response.ok && typeof body === "object" && body !== null && "ok" in body && body.ok === true && "name" in body && body.name === SERVER_NAME;
-  } catch {
-    return false;
-  }
-}
-
-function credentialsDir(): string {
-  return join(homedir(), ".config", "onebrain");
-}
-
-function isMissing(error: unknown): boolean {
-  return error instanceof Error && "code" in error && error.code === "ENOENT";
-}
-
-export function rewriteHookCredentials(fromUrl: string, toUrl: string): number {
-  let dir: string[];
-  try {
-    dir = readdirSync(credentialsDir());
+    publish(bound, socket);
   } catch (error) {
-    if (isMissing(error)) return 0;
+    server.close();
     throw error;
   }
-  let changed = 0;
-  for (const name of dir.filter((entry) => entry.startsWith(CREDENTIALS_PREFIX))) {
-    const file = join(credentialsDir(), name);
-    const lines = readFileSync(file, "utf8").split("\n");
-    const index = lines.findIndex((line) => MCP_URL_LINE.exec(line)?.[1] === fromUrl);
-    if (index === -1) continue;
-    const ending = MCP_URL_LINE.exec(lines[index] ?? "")?.[2] ?? "";
-    lines[index] = `MCP_URL=${toUrl}${ending}`;
-    const temp = `${file}.tmp`;
-    try {
-      writeFileSync(temp, lines.join("\n"), { mode: statSync(file).mode & 0o777 });
-      renameSync(temp, file);
-    } catch (error) {
-      rmSync(temp, { force: true });
-      throw error;
-    }
-    changed += 1;
+  const removeSocket = removerOf(socket);
+  const stopQueue = startQueueTimer(tenantId, drainVectorOutbox);
+  return () => {
+    stopQueue();
+    server.close();
+    server.closeAllConnections();
+    removeSocket();
+  };
+}
+
+export async function serve(config: LocalConfig): Promise<void> {
+  applyEnv(config);
+  watchConfig();
+  const stop = await startLocalServer(config.tenantId);
+  writeFileSync(paths.serverPid(), String(process.pid), { mode: PRIVATE_FILE_MODE });
+  process.once("SIGTERM", () => {
+    stop();
+    if (readPid() === process.pid) rmSync(paths.serverPid(), { force: true });
+    process.exit(0);
+  });
+}
+
+async function askServer(path: string): Promise<unknown> {
+  const socket = paths.serverSocket();
+  try {
+    const response = await new Promise<IncomingMessage>((resolve, reject) => {
+      request({ socketPath: socket, path, signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS) }, resolve).once("error", reject).end();
+    });
+    if (response.statusCode === 200) return await json(response);
+    response.resume();
+    return null;
+  } catch {
+    return null;
   }
-  return changed;
+}
+
+export async function serverRunning(): Promise<boolean> {
+  const body = await askServer("/healthz");
+  return typeof body === "object" && body !== null && "ok" in body && body.ok === true && "name" in body && body.name === SERVER_NAME;
+}
+
+async function pidOnSocket(): Promise<number | null> {
+  const body = await askServer(PID_PATH);
+  return typeof body === "object" && body !== null && "pid" in body && typeof body.pid === "number" ? body.pid : null;
+}
+
+function socketAccepts(socket: string): Promise<boolean> {
+  return new Promise((resolve, reject) => {
+    const probe = connect(socket);
+    probe.once("connect", () => {
+      probe.destroy();
+      resolve(true);
+    });
+    probe.once("error", (error) => (NOTHING_LISTENING.includes(String(codeOf(error))) ? resolve(false) : reject(error)));
+  });
 }
 
 function launchDetached(config: LocalConfig): void {
@@ -182,54 +201,33 @@ function launchDetached(config: LocalConfig): void {
   }
 }
 
-function localMcpUrl(port: number): string {
-  return `${LOCAL_URL_PREFIX}${port}/mcp`;
-}
-
 export function ensureServer(
   config: LocalConfig,
   launch: (config: LocalConfig) => void | Promise<void> = launchDetached,
 ): Promise<LocalConfig> {
   return withLock(async () => {
-    let current = readConfig() ?? config;
-    if (await serverRunning(current.server.port)) return current;
-    if (!(await canBind(current.server.port))) {
-      if (await ownServerOn(current.server.port)) {
-        await waitUntilRunning(current.server.port);
-        return current;
-      }
-      const from = localMcpUrl(current.server.port);
-      current = { ...current, server: { port: await findFreePort() } };
-      writeConfig(current);
-      rewriteHookCredentials(from, localMcpUrl(current.server.port));
+    const current = readConfig() ?? config;
+    if (await serverRunning()) return current;
+    const socket = paths.serverSocket();
+    if (!(await socketAccepts(socket))) {
+      if (pidAlive(readPid()) && (await answersWithin(LIVE_PID_WAIT_MS))) return current;
+      for (const leftover of paths.bindNames()) rmSync(leftover, { force: true });
+      rmSync(socket, { force: true });
+      await checkHardLinks();
+      await launch(current);
     }
-    await launch(current);
-    await waitUntilRunning(current.server.port);
+    if (!(await answersWithin(START_TIMEOUT_MS))) throw new Error(`The local server did not start. See ${logFile()}.`);
     return current;
   });
 }
 
-async function waitUntilRunning(port: number): Promise<void> {
-  const deadline = Date.now() + START_TIMEOUT_MS;
-  while (!(await serverRunning(port))) {
-    if (Date.now() > deadline) throw new Error(`The local server did not start. See ${logFile()}.`);
+async function answersWithin(timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (!(await serverRunning())) {
+    if (Date.now() > deadline) return false;
     await sleep(POLL_MS);
   }
-}
-
-function isAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ESRCH") return false;
-    throw error;
-  }
-}
-
-async function ownServerOn(port: number): Promise<boolean> {
-  const pid = readPid();
-  return pid !== null && (await serverPidOn(port)) === pid && isAlive(pid);
+  return true;
 }
 
 function readPid(): number | null {
@@ -237,38 +235,36 @@ function readPid(): number | null {
   try {
     text = readFileSync(paths.serverPid(), "utf8").trim();
   } catch (error) {
-    if (isMissing(error)) return null;
+    if (codeOf(error) === "ENOENT") return null;
     throw error;
   }
   const pid = PLAIN_PID.test(text) ? Number(text) : null;
   return pid !== null && pid <= MAX_PID ? pid : null;
 }
 
-async function serverPidOn(port: number): Promise<number | null> {
+function pidAlive(pid: number | null): boolean {
+  if (pid === null) return false;
   try {
-    const response = await fetch(`http://${LOOPBACK}:${port}/pid`, { signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS) });
-    const body: unknown = await response.json();
-    return response.ok && typeof body === "object" && body !== null && "pid" in body && typeof body.pid === "number" ? body.pid : null;
-  } catch {
-    return null;
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if (codeOf(error) === "EPERM") return true;
+    if (codeOf(error) === "ESRCH") return false;
+    throw error;
   }
 }
 
 export async function stopServer(): Promise<void> {
-  const config = readConfig();
   const pid = readPid();
-  if (!config || pid === null) return;
-  const { port } = config.server;
-  if ((await serverPidOn(port)) !== pid) return;
+  if (pid === null) return;
+  if ((await pidOnSocket()) !== pid) return;
   try {
     process.kill(pid, "SIGTERM");
   } catch (error) {
-    if (!(error instanceof Error && "code" in error && error.code === "ESRCH")) {
-      throw new Error(NOT_STOPPED_MESSAGE, { cause: error });
-    }
+    if (codeOf(error) !== "ESRCH") throw new Error(NOT_STOPPED_MESSAGE, { cause: error });
   }
   const deadline = Date.now() + STOP_TIMEOUT_MS;
-  while (await serverRunning(port)) {
+  while (await serverRunning()) {
     if (Date.now() > deadline) throw new Error(STILL_RUNNING_MESSAGE);
     await sleep(POLL_MS);
   }

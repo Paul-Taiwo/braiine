@@ -4,7 +4,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync, 
 import { createServer as createHttpServer, type IncomingMessage, type Server } from "node:http";
 import { createServer as createNetServer, type Server as NetServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { HOOK_SCRIPT } from "./hook-script.js";
 
 const TOKEN = "obh_test_token";
@@ -12,6 +12,7 @@ const EVENT = { hook_event_name: "PostToolUse", session_id: "s1", tool_name: "Ed
 const FAST_MS = 1000;
 const LATE_START_MS = 2000;
 const DELIVERY_WAIT_MS = 8000;
+const SOCKET_WAIT_MS = 8000;
 
 const dirs: string[] = [];
 const servers: Array<Server | NetServer> = [];
@@ -34,13 +35,13 @@ function setup(mcpUrl: string): { home: string; script: string } {
   chmodSync(script, 0o755);
   mkdirSync(join(home, ".config/onebrain"), { recursive: true });
   writeFileSync(join(home, ".config/onebrain/credentials"), `HOOK_TOKEN=${TOKEN}\nMCP_URL=${mcpUrl}\n`);
-  hookUrls.push(`${mcpUrl.replace(/\/mcp$/, "")}/hook`);
+  if (!mcpUrl.startsWith("unix:")) hookUrls.push(`${mcpUrl.replace(/\/mcp$/, "")}/hook`);
   return { home, script };
 }
 
 function run(script: string, home: string, env: NodeJS.ProcessEnv = { ...process.env, HOME: home }) {
   const started = Date.now();
-  const result = spawnSync("bash", [script], { input: JSON.stringify(EVENT), env, encoding: "utf8" });
+  const result = spawnSync("/bin/bash", [script], { input: JSON.stringify(EVENT), env, encoding: "utf8" });
   return { result, elapsed: Date.now() - started };
 }
 
@@ -53,6 +54,29 @@ function listenOn(server: Server | NetServer, port = 0): Promise<number> {
       resolve(address.port);
     });
   });
+}
+
+function listenOnSocket(server: Server, path: string): Promise<void> {
+  servers.push(server);
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(path, () => resolve());
+  });
+}
+
+function shortTempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "hs-"));
+  dirs.push(dir);
+  return dir;
+}
+
+function curlStub(home: string): { env: NodeJS.ProcessEnv; ran: () => boolean } {
+  const bin = join(home, "stub-bin");
+  const marker = join(home, "curl-ran");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "curl"), `#!/bin/sh\n: > '${marker}'\n`);
+  chmodSync(join(bin, "curl"), 0o755);
+  return { env: { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}` }, ran: () => existsSync(marker) };
 }
 
 function recordingServer(received: Received[]): Server {
@@ -190,4 +214,64 @@ describe("HOOK_SCRIPT", () => {
     expect(result.stdout).toBe("");
     expect(result.stderr).toBe("");
   });
+
+  it.each([
+    ["a plain path", "s", (url: string) => url],
+    ["a quoted path with a space and a glob character", "a b*/s", (url: string) => `'${url}'`]
+  ])("delivers the event with the hook token over a unix: URL with %s", async (_case, relative, credentialValue) => {
+    const received: Received[] = [];
+    const socket = join(shortTempDir(), relative);
+    mkdirSync(dirname(socket), { recursive: true });
+    await listenOnSocket(recordingServer(received), socket);
+    const { home, script } = setup(`unix:${socket}`);
+    writeFileSync(join(home, ".config/onebrain/credentials"), `HOOK_TOKEN=${TOKEN}\nMCP_URL=${credentialValue(`unix:${socket}`)}\n`);
+    const { result } = run(script, home);
+    expect(result.status).toBe(0);
+    await waitFor(() => received.length > 0, DELIVERY_WAIT_MS);
+    expect(received).toEqual([{ path: "/hook", authorization: `Bearer ${TOKEN}`, body: EVENT }]);
+  }, 15_000);
+
+  it.each([
+    ["does not exist", (dir: string) => join(dir, "missing")],
+    ["is a regular file", (dir: string) => {
+      const file = join(dir, "plain");
+      writeFileSync(file, "");
+      return file;
+    }]
+  ])("returns at once and never starts curl when the unix: path %s for the whole wait", async (_case, makePath) => {
+    const { home, script } = setup(`unix:${makePath(shortTempDir())}`);
+    const curl = curlStub(home);
+    const { result, elapsed } = run(script, home, curl.env);
+    expect(result.status).toBe(0);
+    expect(elapsed).toBeLessThan(FAST_MS);
+    await new Promise((r) => setTimeout(r, SOCKET_WAIT_MS + 2 * FAST_MS));
+    expect(curl.ran()).toBe(false);
+  }, 20_000);
+
+  it("delivers an event over a unix: URL to a server that starts 2 seconds later", async () => {
+    const received: Received[] = [];
+    const socket = join(shortTempDir(), "s");
+    const { home, script } = setup(`unix:${socket}`);
+    const { result, elapsed } = run(script, home);
+    expect(result.status).toBe(0);
+    expect(elapsed).toBeLessThan(FAST_MS);
+    await new Promise((r) => setTimeout(r, LATE_START_MS));
+    await listenOnSocket(recordingServer(received), socket);
+    await waitFor(() => received.length > 0, DELIVERY_WAIT_MS);
+    expect(received).toEqual([{ path: "/hook", authorization: `Bearer ${TOKEN}`, body: EVENT }]);
+  }, 15_000);
+
+  it("does not wait when the folder for the unix: socket does not exist", async () => {
+    const folder = join(shortTempDir(), "run");
+    const socket = join(folder, "s");
+    const { home, script } = setup(`unix:${socket}`);
+    const curl = curlStub(home);
+    const { result } = run(script, home, curl.env);
+    expect(result.status).toBe(0);
+    await new Promise((r) => setTimeout(r, FAST_MS));
+    mkdirSync(folder);
+    await listenOnSocket(recordingServer([]), socket);
+    await new Promise((r) => setTimeout(r, LATE_START_MS));
+    expect(curl.ran()).toBe(false);
+  }, 15_000);
 });
