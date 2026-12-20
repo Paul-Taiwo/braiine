@@ -593,6 +593,28 @@ describe("continuity fact write boundary", () => {
     expect(result[0]?.changed).toBe(true);
     expect(await prisma.decision.count({ where: { tenantId } })).toBe(2);
   }));
+  it("keeps a stored decision reason when the same decision is extracted again without one", async () => fixture(async ({ tenantId, principal }) => {
+    const scope = { scopeType: "org" as const, scopeId: tenantId };
+    const decision = { id: `ing_dec_${randomUUID()}`, tenantId, title: "Use Postgres for the queue",
+      status: "open" as const, sourceRef: "ingest://text", scope };
+    await commitExtractedClaims(await prepareExtractedClaims([{ kind: "decision",
+      value: { ...decision, rationale: "It is already in the stack" } }], principal, { tenantId, scope }));
+    await commitExtractedClaims(await prepareExtractedClaims([{ kind: "decision", value: decision }],
+      principal, { tenantId, scope }));
+    expect(await prisma.decision.findUniqueOrThrow({ where: { tenantId_id: { tenantId, id: decision.id } } }))
+      .toMatchObject({ rationale: "It is already in the stack", revision: 1 });
+  }));
+  it("replaces a stored decision reason when the same decision is extracted with a new one", async () => fixture(async ({ tenantId, principal }) => {
+    const scope = { scopeType: "org" as const, scopeId: tenantId };
+    const decision = { id: `ing_dec_${randomUUID()}`, tenantId, title: "Use Postgres for the queue",
+      status: "open" as const, sourceRef: "ingest://text", scope };
+    await commitExtractedClaims(await prepareExtractedClaims([{ kind: "decision",
+      value: { ...decision, rationale: "It is already in the stack" } }], principal, { tenantId, scope }));
+    await commitExtractedClaims(await prepareExtractedClaims([{ kind: "decision",
+      value: { ...decision, rationale: "It survives restarts" } }], principal, { tenantId, scope }));
+    expect(await prisma.decision.findUniqueOrThrow({ where: { tenantId_id: { tenantId, id: decision.id } } }))
+      .toMatchObject({ rationale: "It survives restarts", revision: 2 });
+  }));
   it("keeps identical extracted decisions separate across scopes", async () => fixture(async ({ tenantId, userId, principal }) => {
     const title = "Single Write Path Decision";
     const rationale = "All continuity writes go through packages/continuity-writes";

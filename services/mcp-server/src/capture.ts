@@ -5,9 +5,12 @@ import { isAccessSessionActive } from "@one-brain/db";
 import { buildDefaultRegistry, buildWriteHandlers, dispatchToolCall, type ToolRegistry } from "./index.js";
 import { extractionAvailable } from "./availability.js";
 import { hookTokenIdOf } from "./hook-auth/index.js";
-import { classify, compactPair, extractionKind, hasPrompt, isHookPair, isOwnToolEvent, serialize, truncate } from "./capture-transcript.js";
+import { continuityNow } from "@one-brain/continuity-writes";
+import {
+  classify, compactPair, extractionKind, hasPrompt, isHookPair, isOwnToolEvent, recordedBlock, recordedLine, serialize, truncate
+} from "./capture-transcript.js";
 
-export { CAPTURE_MAX_STORED_PAIR_CHARS } from "./capture-transcript.js";
+export { CAPTURE_MAX_STORED_PAIR_CHARS, CAPTURE_RECORDED_LINE_CHARS } from "./capture-transcript.js";
 
 export const CAPTURE_WINDOW_SIZE = Number(process.env.ONE_BRAIN_CAPTURE_WINDOW_SIZE ?? "10");
 export const CAPTURE_MAX_BUFFERED_PAIRS = 200;
@@ -15,6 +18,8 @@ export const CAPTURE_MAX_SESSIONS_PER_USER = 50;
 export const CAPTURE_INACTIVITY_TTL_SEC = 30 * 60;
 export const CAPTURE_IDLE_FLUSH_MS = Number(process.env.ONE_BRAIN_CAPTURE_IDLE_FLUSH_MS ?? "300000");
 const CAPTURE_MAX_TOKENS = Number(process.env.ONE_BRAIN_CAPTURE_MAX_TOKENS ?? "4000");
+export const CAPTURE_RECORDED_LIST_SIZE = 40;
+export const CAPTURE_SOURCE_REF = "mcp://session-capture";
 const CAPTURE_SWEEP_INTERVAL_MS = Number(process.env.ONE_BRAIN_CAPTURE_SWEEP_INTERVAL_MS ?? "30000");
 const CAPTURE_COOLDOWN_MS = Number(process.env.ONE_BRAIN_CAPTURE_COOLDOWN_MS ?? "120000");
 const CAPTURE_MAX_FLUSHES_PER_USER = Number(process.env.ONE_BRAIN_CAPTURE_MAX_FLUSHES_PER_USER ?? "4");
@@ -135,12 +140,65 @@ async function runInPersonChain(person: string, task: () => Promise<void>): Prom
   return ok;
 }
 
-async function extractAgentSession(content: string, format: "markdown" | "plaintext" | "transcript") {
-  return { ...(await extractFromText(content, format, { agentSession: true })), entities: [], edges: [] };
+function factValueText(valueJson: unknown): string {
+  if (typeof valueJson === "object" && valueJson !== null && "value" in valueJson && typeof valueJson.value === "string") {
+    return valueJson.value;
+  }
+  return JSON.stringify(valueJson);
 }
 
-function flushRegistry(claims: Claims): ToolRegistry {
-  return { ...buildDefaultRegistry(claims), ...buildWriteHandlers(claims, { extract: extractAgentSession }) } as ToolRegistry;
+async function recordedList(claims: Claims): Promise<string> {
+  const captured = { tenantId: claims.tenant_id, scopeType: "individual", scopeId: claims.sub, sourceRef: CAPTURE_SOURCE_REF };
+  const newest = { orderBy: { createdAt: "desc" as const }, take: CAPTURE_RECORDED_LIST_SIZE };
+  const now = continuityNow();
+  const [facts, decisions, tasks] = await Promise.all([
+    prisma.fact.findMany({
+      where: {
+        ...captured,
+        OR: [{ validUntil: null }, { validUntil: { gt: now } }],
+        AND: [{ OR: [{ validFrom: null }, { validFrom: { lte: now } }] }]
+      },
+      select: { key: true, valueJson: true, createdAt: true },
+      ...newest
+    }),
+    prisma.decision.findMany({ where: { ...captured, status: { not: "archived" } }, select: { title: true, rationale: true, createdAt: true }, ...newest }),
+    prisma.task.findMany({ where: { ...captured, status: { not: "archived" } }, select: { title: true, createdAt: true }, ...newest })
+  ]);
+  const entries = [
+    ...facts.map((fact) => ({ at: fact.createdAt, line: `fact ${fact.key}: ${factValueText(fact.valueJson)}` })),
+    ...decisions.map((decision) => ({
+      at: decision.createdAt,
+      line: decision.rationale ? `decision: ${decision.title} (${decision.rationale})` : `decision: ${decision.title}`
+    })),
+    ...tasks.map((task) => ({ at: task.createdAt, line: `task: ${task.title}` }))
+  ];
+  const lines = entries
+    .sort((a, b) => b.at.getTime() - a.at.getTime())
+    .slice(0, CAPTURE_RECORDED_LIST_SIZE)
+    .reverse()
+    .map((entry) => recordedLine(entry.line));
+  return recordedBlock(lines);
+}
+
+async function recordedListOrNothing(claims: Claims, sessionId: string): Promise<string> {
+  try {
+    return await recordedList(claims);
+  } catch (err) {
+    process.stderr.write(`[mcp-server] capture list failed for ${sessionId}: ${String(err)}\n`);
+    return "";
+  }
+}
+
+function extractAgentSession(recorded: string) {
+  return async (content: string, format: "markdown" | "plaintext" | "transcript") => ({
+    ...(await extractFromText(`${recorded}${content}`, format, { agentSession: true })),
+    entities: [],
+    edges: []
+  });
+}
+
+function flushRegistry(claims: Claims, recorded: string): ToolRegistry {
+  return { ...buildDefaultRegistry(claims), ...buildWriteHandlers(claims, { extract: extractAgentSession(recorded) }) } as ToolRegistry;
 }
 
 function flushClaims(claims: Claims): Claims {
@@ -205,6 +263,7 @@ export async function flushSession(
       return;
     }
     const dispatchClaims = flushClaims(claims);
+    const recorded = await recordedListOrNothing(claims, sessionId);
     try {
       await dispatchToolCall(
         {
@@ -214,12 +273,12 @@ export async function flushSession(
             actorId: claims.sub,
             content,
             format: pairs.every(isHookPair) ? "transcript" : "plaintext",
-            sourceRef: "mcp://session-capture",
+            sourceRef: CAPTURE_SOURCE_REF,
             scope: { scopeType: "individual", scopeId: claims.sub, projectId: claims.sub },
             meta: { source: "session-captured", sessionId }
           }
         },
-        flushRegistry(dispatchClaims),
+        flushRegistry(dispatchClaims, recorded),
         { claims: dispatchClaims }
       );
     } catch (err) {

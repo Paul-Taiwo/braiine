@@ -256,13 +256,14 @@ export async function prepareExtractedClaims(claims: ExtractedClaimInput[], prin
       const input = claim.value;
       const row = await prisma.decision.findUnique({ where: { tenantId_id: {
         tenantId: input.tenantId, id: input.id } }, select: { revision: true, status: true,
-          scopeType: true, scopeId: true, projectId: true } });
+          rationale: true, scopeType: true, scopeId: true, projectId: true } });
       if (await wasExtractedRecordMoved(prisma, claim, row)) continue;
       if (row?.status === "archived" && equalScope({
         scopeType: row.scopeType as Scope["scopeType"], scopeId: row.scopeId,
         projectId: row.projectId }, input.scope)) continue;
       const value = await prepareRecord("decision",
         { ...input, status: row?.status ?? input.status,
+          rationale: input.rationale ?? row?.rationale ?? undefined,
           operationId: key, expectedRevision: row?.revision ?? 0 }, principal);
       value.payloadHash = payloadHash;
       if (principal.kind !== "connection" && !row && deletionGeneration === null) {

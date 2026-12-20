@@ -4,6 +4,7 @@ export const CAPTURE_MAX_PAIR_CHARS = Number(process.env.ONE_BRAIN_CAPTURE_MAX_P
 export const CAPTURE_MAX_PROMPT_CHARS = Number(process.env.ONE_BRAIN_CAPTURE_MAX_PROMPT_CHARS ?? "8000");
 export const CAPTURE_MAX_STORED_PAIR_CHARS = 16000;
 export const CAPTURE_MAX_NAME_CHARS = 200;
+export const CAPTURE_RECORDED_LINE_CHARS = 240;
 export const TURN_END_EVENTS = new Set(["hook.stop", "hook.sessionend", "hook.post_cascade_response"]);
 
 const CAPTURE_EVENT_TOOL = "brain_capture_event";
@@ -104,6 +105,14 @@ export function compactPair(pair: CapturedPair): CapturedPair {
   if (pair.activatedSkill) compact.activatedSkill = pair.activatedSkill;
   if (classified.kind !== "plain") compact.input = { eventType: name(classified.eventType), payload: stampPayload(pair) };
   return compact;
+}
+
+export function recordedLine(text: string): string {
+  return text.replace(/\s+/g, " ").trim().slice(0, CAPTURE_RECORDED_LINE_CHARS).replace(/[\uD800-\uDBFF]$/, "");
+}
+
+export function recordedBlock(lines: string[]): string {
+  return lines.length === 0 ? "" : `Already recorded:\n${lines.map((line) => `- ${line}`).join("\n")}${PAIR_SEPARATOR}`;
 }
 
 export function serialize(pairs: CapturedPair[]): string {

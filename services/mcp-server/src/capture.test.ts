@@ -8,6 +8,9 @@ import {
   CAPTURE_MAX_BUFFERED_PAIRS,
   CAPTURE_MAX_SESSIONS_PER_USER,
   CAPTURE_MAX_STORED_PAIR_CHARS,
+  CAPTURE_RECORDED_LINE_CHARS,
+  CAPTURE_RECORDED_LIST_SIZE,
+  CAPTURE_SOURCE_REF,
   appendPair,
   buildCaptureHook,
   drainPairs,
@@ -15,8 +18,9 @@ import {
   sweepCaptureSessions,
   type CapturedPair
 } from "./capture.js";
-import { extractionKind, serialize, truncate } from "./capture-transcript.js";
-import { resetCaptureState, startExtractionFixture, waitFor, type ExtractionFixture, type FakeOpenAI } from "./test-extraction.js";
+import { extractionKind, recordedLine, serialize, truncate } from "./capture-transcript.js";
+import { handleMcpRequest } from "./mcp-server.js";
+import { deleteTenantRows, resetCaptureState, startExtractionFixture, waitFor, type ExtractionFixture, type FakeOpenAI } from "./test-extraction.js";
 
 const claims = { tenant_id: "t", sub: "u", scopes: ["brain.write"] } as Claims;
 
@@ -72,6 +76,14 @@ describe("extractionKind", () => {
     const reads = Array.from({ length: 10 }, (_, i) => resultPair("Read", `r${i}`));
     expect(new Set(reads.map(extractionKind)).size).toBe(1);
     expect(new Set([resultPair("Read", "a"), resultPair("Edit", "b")].map(extractionKind)).size).toBe(2);
+  });
+});
+
+describe("recordedLine", () => {
+  it("never leaves half of a character at the cut", () => {
+    const line = recordedLine(`${"x".repeat(CAPTURE_RECORDED_LINE_CHARS - 1)}\u{1F600} tail`);
+    expect(Buffer.from(line, "utf8").toString("utf8")).toBe(line);
+    expect(line.length).toBeLessThanOrEqual(CAPTURE_RECORDED_LINE_CHARS);
   });
 });
 
@@ -212,6 +224,19 @@ describe("flushing", () => {
     expect(await prisma.fact.count({ where: { tenantId, key: "deploy.region" } })).toBe(1);
     expect(await prisma.entity.count({ where: { tenantId } })).toBe(0);
     expect(await prisma.entityEdge.count({ where: { tenantId } })).toBe(0);
+  }, 30_000);
+
+  it("stores a decision without a reason and the fact next to it", async () => {
+    fake.respondWith({
+      facts: [{ key: "deploy.region", value: "Frankfurt is the production region", confidence: 0.9 }],
+      decisions: [{ title: "Use Postgres", rationale: "" }]
+    });
+    const sessionId = `no-reason-${randomUUID()}`;
+    await record(sessionId, promptPair("we use Postgres and deploy to Frankfurt"));
+    expect(await flushSession(sessionId, flushClaims)).toBe("flushed");
+    expect(await prisma.fact.count({ where: { tenantId, key: "deploy.region" } })).toBe(1);
+    const decisions = await prisma.decision.findMany({ where: { tenantId }, select: { title: true, rationale: true } });
+    expect(decisions).toEqual([{ title: "Use Postgres", rationale: null }]);
   }, 30_000);
 
   it("sends a session made only of hook events to extraction", async () => {
@@ -363,7 +388,7 @@ describe("flushing", () => {
     expect(await stuckSweep).toEqual({ flushed: 1, forgotten: 1 });
   }, 30_000);
 
-  it("sends the transcript with nothing ahead of it", async () => {
+  it("lists what an earlier flush saved ahead of the next transcript", async () => {
     fake.respondWith({ facts: [{ key: "deploy.target", value: "Production runs in Frankfurt", confidence: 0.9 }] });
     const sessionId = `plain-${randomUUID()}`;
     await record(sessionId, promptPair("first-prompt"));
@@ -373,8 +398,7 @@ describe("flushing", () => {
     expect(fake.requestBodies).toHaveLength(2);
     const user = (JSON.parse(fake.requestBodies[1]!) as { messages: { role: string; content: string }[] })
       .messages.find((message) => message.role === "user")!.content;
-    expect(user).toBe("Format: transcript\n\n---\n\nUser: second-prompt");
-    expect(user).not.toContain("Already recorded");
+    expect(user).toBe("Format: transcript\n\n---\n\nAlready recorded:\n- fact deploy.target: Production runs in Frankfurt\n\n---\n\nUser: second-prompt");
   }, 30_000);
 
   it("limits extractions per person across sessions", async () => {
@@ -404,4 +428,183 @@ describe("flushing", () => {
     await Promise.all(flushes);
     expect(fake.requestBodies).toHaveLength(2);
   }, 30_000);
+
+  describe("already recorded list", () => {
+    const BASE_TIME = Date.parse("2026-01-01T00:00:00.000Z");
+    const HEADER = "Already recorded:\n";
+    const LIST_END = "\n\n---\n\n";
+
+    function at(index: number): Date {
+      return new Date(BASE_TIME + index * 1000);
+    }
+
+    async function saveFact(tenant: string, person: string, key: string, index: number, extra: Record<string, unknown> = {}) {
+      await prisma.fact.create({ data: {
+        id: `fact-${randomUUID()}`, tenantId: tenant, key, valueJson: { value: `value of ${key}` },
+        scopeType: "individual", scopeId: person, sourceRef: CAPTURE_SOURCE_REF, createdAt: at(index), ...extra
+      } });
+    }
+
+    async function saveDecision(tenant: string, person: string, title: string, rationale: string | null, index: number, status = "open") {
+      await prisma.decision.create({ data: {
+        id: `dec-${randomUUID()}`, tenantId: tenant, title, rationale, status,
+        scopeType: "individual", scopeId: person, sourceRef: CAPTURE_SOURCE_REF, createdAt: at(index)
+      } });
+    }
+
+    async function saveTask(tenant: string, person: string, title: string, index: number, status = "open") {
+      await prisma.task.create({ data: {
+        id: `task-${randomUUID()}`, tenantId: tenant, title, status,
+        scopeType: "individual", scopeId: person, sourceRef: CAPTURE_SOURCE_REF, createdAt: at(index)
+      } });
+    }
+
+    function sentContent(request = 0): string {
+      const body = JSON.parse(fake.requestBodies[request]!) as { messages: { content: string }[] };
+      return body.messages[1]!.content;
+    }
+
+    function listedLines(request = 0): string[] {
+      const content = sentContent(request);
+      if (!content.includes(HEADER)) return [];
+      return content.split(HEADER)[1]!.split(LIST_END)[0]!.split("\n").map((line) => line.replace(/^- /, ""));
+    }
+
+    async function flushOnePrompt(): Promise<void> {
+      const sessionId = `list-${randomUUID()}`;
+      await record(sessionId, promptPair("list-prompt"));
+      await flushSession(sessionId, flushClaims);
+    }
+
+    it("sends the newest records oldest first, capped, cleaned and cut", async () => {
+      const factCount = CAPTURE_RECORDED_LIST_SIZE + 1;
+      for (let i = 0; i < factCount; i++) await saveFact(tenantId, actorId, `k.${i}`, i);
+      await saveDecision(tenantId, actorId, "Use  Postgres\nnow", "because\n\nit is  fine", factCount);
+      await saveDecision(tenantId, actorId, "Ship weekly", null, factCount + 1);
+      await saveTask(tenantId, actorId, "x".repeat(CAPTURE_RECORDED_LINE_CHARS * 2), factCount + 2);
+      await flushOnePrompt();
+      const lines = listedLines();
+      const total = factCount + 3;
+      const dropped = total - CAPTURE_RECORDED_LIST_SIZE;
+      const expectedFacts = Array.from({ length: factCount - dropped }, (_, i) => `fact k.${i + dropped}: value of k.${i + dropped}`);
+      expect(lines).toEqual([
+        ...expectedFacts,
+        "decision: Use Postgres now (because it is fine)",
+        "decision: Ship weekly",
+        `task: ${"x".repeat(CAPTURE_RECORDED_LINE_CHARS * 2)}`.slice(0, CAPTURE_RECORDED_LINE_CHARS)
+      ]);
+      expect(lines).toHaveLength(CAPTURE_RECORDED_LIST_SIZE);
+    }, 30_000);
+
+    it("never lists another person's records or another tenant's records", async () => {
+      const other = await fixture.addPerson();
+      const otherTenant = `capture-list-other-${randomUUID().replaceAll("-", "")}`;
+      await prisma.tenant.create({ data: { id: otherTenant, name: otherTenant } });
+      try {
+        await saveFact(tenantId, actorId, "mine.fact", 1);
+        await saveFact(tenantId, other.sub, "theirs.fact", 2);
+        await saveDecision(tenantId, other.sub, "Their decision", "r", 3);
+        await saveTask(tenantId, other.sub, "Their task", 4);
+        await saveFact(otherTenant, actorId, "elsewhere.fact", 5);
+        await saveFact(tenantId, actorId, "project.fact", 6, { scopeType: "project" });
+        await flushOnePrompt();
+        expect(listedLines()).toEqual(["fact mine.fact: value of mine.fact"]);
+      } finally {
+        await deleteTenantRows(otherTenant);
+      }
+    }, 30_000);
+
+    it("lists only records that session capture saved", async () => {
+      fake.respondWith({
+        facts: [{ key: "captured.fact", value: "Captured fact", confidence: 0.9 }],
+        decisions: [{ title: "Captured decision", rationale: "Captured reason" }],
+        tasks: [{ title: "Captured task", status: "open" }]
+      });
+      await flushOnePrompt();
+      fake.respondWith({});
+      const writer = { ...flushClaims, scopes: ["brain.read", "brain.write"] };
+      const scope = { scopeType: "individual", scopeId: actorId };
+      const saved: [string, Record<string, unknown>][] = [
+        ["brain_upsert_fact", { id: `fact-${randomUUID()}`, key: "hand.fact", valueJson: { value: "Hand fact" } }],
+        ["brain_record_decision", { id: `dec-${randomUUID()}`, title: "Hand decision", rationale: "Hand reason" }],
+        ["brain_record_task", { id: `task-${randomUUID()}`, title: "Hand task", status: "open" }]
+      ];
+      for (const [name, args] of saved) {
+        const result = await handleMcpRequest({ jsonrpc: "2.0", id: randomUUID(), method: "tools/call",
+          params: { name, arguments: { tenantId, scope, ...args } } }, writer) as { isError?: boolean };
+        expect(result.isError).not.toBe(true);
+      }
+      expect(await prisma.fact.count({ where: { tenantId, key: "hand.fact" } })).toBe(1);
+      expect(await prisma.decision.count({ where: { tenantId, title: "Hand decision" } })).toBe(1);
+      expect(await prisma.task.count({ where: { tenantId, title: "Hand task" } })).toBe(1);
+      await flushOnePrompt();
+      expect(listedLines(1).sort()).toEqual([
+        "decision: Captured decision (Captured reason)",
+        "fact captured.fact: Captured fact",
+        "task: Captured task"
+      ]);
+    }, 30_000);
+
+    it("leaves out retracted and archived records", async () => {
+      await saveFact(tenantId, actorId, "live.fact", 1);
+      await saveFact(tenantId, actorId, "retracted.fact", 2, { validUntil: new Date(Date.now() - 60_000) });
+      await saveDecision(tenantId, actorId, "Archived decision", "r", 3, "archived");
+      await saveTask(tenantId, actorId, "Archived task", 4, "archived");
+      await saveTask(tenantId, actorId, "Live task", 5);
+      await flushOnePrompt();
+      expect(listedLines()).toEqual(["fact live.fact: value of live.fact", "task: Live task"]);
+    }, 30_000);
+
+    async function tracedContents(): Promise<string[]> {
+      const traces = await prisma.packetTrace.findMany({ where: { tenantId }, select: { inputJson: true } });
+      return traces.map((trace) => (trace.inputJson as { request: { content: string } }).request.content);
+    }
+
+    it("sends exactly the bare transcript when nothing is saved", async () => {
+      await flushOnePrompt();
+      const traced = await tracedContents();
+      expect(traced).toHaveLength(1);
+      expect(sentContent()).toBe(`Format: transcript${LIST_END}${traced[0]}`);
+    }, 30_000);
+
+    it("keeps the list out of everything that is stored or traced", async () => {
+      await saveFact(tenantId, actorId, "mine.fact", 1);
+      await saveDecision(tenantId, actorId, "Mine decision", "because", 2);
+      fake.respondWith({ facts: [{ key: "deploy.region", value: "Frankfurt is the production region", confidence: 0.9 }] });
+      await flushOnePrompt();
+      expect(listedLines()).toEqual(["fact mine.fact: value of mine.fact", "decision: Mine decision (because)"]);
+      const traced = await tracedContents();
+      expect(traced).toHaveLength(1);
+      expect(sentContent()).toBe(`Format: transcript${LIST_END}${HEADER}- fact mine.fact: value of mine.fact\n- decision: Mine decision (because)${LIST_END}${traced[0]}`);
+      const tracedAndEvents = JSON.stringify([
+        await prisma.packetTrace.findMany({ where: { tenantId }, select: { inputJson: true, policyTraceJson: true, outputMetaJson: true, retrievalTraceJson: true } }),
+        await prisma.eventLog.findMany({ where: { tenantId } })
+      ]);
+      expect(tracedAndEvents).not.toContain("value of mine.fact");
+      expect(tracedAndEvents).not.toContain("Mine decision (because)");
+      const records = JSON.stringify([
+        await prisma.fact.findMany({ where: { tenantId }, select: { key: true, valueJson: true, sourceRef: true } }),
+        await prisma.decision.findMany({ where: { tenantId }, select: { title: true, rationale: true, sourceRef: true } }),
+        await prisma.task.findMany({ where: { tenantId }, select: { title: true, sourceRef: true } })
+      ]);
+      expect(tracedAndEvents + records).not.toContain("Already recorded");
+    }, 30_000);
+
+    it("still extracts when the list cannot be read", async () => {
+      await saveFact(tenantId, actorId, "mine.fact", 1);
+      const failing = vi.spyOn(prisma.fact, "findMany").mockRejectedValueOnce(new Error("list unavailable"));
+      const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+      try {
+        await flushOnePrompt();
+        expect(failing).toHaveBeenCalled();
+        expect(fake.requestBodies).toHaveLength(1);
+        expect(sentContent()).not.toContain("Already recorded");
+        expect(sentContent()).toContain("list-prompt");
+        expect(stderr.mock.calls.map(([line]) => String(line)).join("")).toContain("list unavailable");
+      } finally {
+        stderr.mockRestore();
+        failing.mockRestore();
+      }
+    }, 30_000);
+  });
 });
