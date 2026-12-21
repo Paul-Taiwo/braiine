@@ -1,5 +1,5 @@
 {
-  "name": "one-brain",
+  "name": "braiine",
   "version": "0.1.0",
   "license": "MIT",
   "repository": {
@@ -9,7 +9,7 @@
   },
   "type": "commonjs",
   "bin": {
-    "one-brain": "dist/cli.cjs"
+    "braiine": "dist/cli.cjs"
   },
   "files": [
     "dist",

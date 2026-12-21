@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 const shimPath = resolve(__dirname, "prisma-shim.cjs");
 const requireShim = createRequire(__filename);
-const MISSING_CLIENT_MESSAGE = "The database client is not installed. Run: one-brain setup";
+const MISSING_CLIENT_MESSAGE = "The database client is not installed. Run: braiine setup";
 
 function loadShim(): unknown {
   delete requireShim.cache[shimPath];

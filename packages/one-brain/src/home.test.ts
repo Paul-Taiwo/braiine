@@ -247,7 +247,7 @@ describe("home folder", () => {
     expect(refused.message).toContain(process.env.ONE_BRAIN_HOME);
   });
 
-  it("carries on when another one-brain command creates the home at the same moment", () => {
+  it("carries on when another braiine command creates the home at the same moment", () => {
     const home = join(root, "home");
     mockMkdir.mockImplementationOnce((...create: Parameters<typeof mkdirSync>) => {
       realFs.mkdirSync(home, { mode: PRIVATE_DIR_MODE });
@@ -470,7 +470,7 @@ describe("withLock", () => {
       },
       { stale: 2000, update: 1000 },
     );
-    await expect(outcome).rejects.toThrow("Another one-brain command took over set-up. Run the command again.");
+    await expect(outcome).rejects.toThrow("Another braiine command took over set-up. Run the command again.");
     expect(existsSync(paths.lock())).toBe(true);
   }, 30_000);
 

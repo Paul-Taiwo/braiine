@@ -45,7 +45,7 @@ describe.skipIf(process.env.ONE_BRAIN_E2E !== "1")("the install paths", () => {
   }
 
   function layoutAsDependency(withBundle: boolean): string {
-    const folder = join(temp(), "node_modules", "one-brain");
+    const folder = join(temp(), "node_modules", "braiine");
     mkdirSync(folder, { recursive: true });
     cpSync(postinstall, join(folder, "postinstall.mjs"));
     if (withBundle) {
@@ -140,11 +140,11 @@ describe.skipIf(process.env.ONE_BRAIN_E2E !== "1")("the install paths", () => {
   });
 
   it("install.sh installs, then prints the next command without running it", () => {
-    const setup = fakes({ node: 'echo v22.1.0', npm: RECORD_ARGS, "one-brain": RECORD_ARGS });
+    const setup = fakes({ node: 'echo v22.1.0', npm: RECORD_ARGS, "braiine": RECORD_ARGS });
     const result = runInstallScript(setup);
     expect(result.status).toBe(0);
-    expect(recorded(setup.record)).toBe("install -g one-brain\n");
-    expect(result.stdout).toMatch(/^one-brain$/m);
+    expect(recorded(setup.record)).toBe("install -g braiine\n");
+    expect(result.stdout).toMatch(/^braiine$/m);
   });
 
   it("install.sh never calls sudo, even when npm fails", () => {
@@ -152,7 +152,7 @@ describe.skipIf(process.env.ONE_BRAIN_E2E !== "1")("the install paths", () => {
     const result = runInstallScript(setup);
     expect(result.status).not.toBe(0);
     expect(recorded(setup.record)).not.toContain("sudo");
-    expect(recorded(setup.record)).toContain("install -g one-brain");
+    expect(recorded(setup.record)).toContain("install -g braiine");
   });
 
   it("install.sh parses under dash when dash is installed", () => {
@@ -168,7 +168,7 @@ describe.skipIf(process.env.ONE_BRAIN_E2E !== "1")("the install paths", () => {
     const prefix = temp();
     writeFileSync(join(prefix, "package.json"), "{}");
     execFileSync("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", join(packs, filename)], { cwd: prefix, stdio: "pipe" });
-    const installedCli = join(prefix, "node_modules", "one-brain", "dist", "cli.cjs");
+    const installedCli = join(prefix, "node_modules", "braiine", "dist", "cli.cjs");
     const home = harness.track(makeHome());
     expect(existsSync(home.home)).toBe(false);
     const agent = harness.start(home, installedCli);

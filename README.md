@@ -70,7 +70,7 @@ AI agents lose context when sessions end. One Brain solves this by giving agents
 - `storage`: S3-compatible object storage abstraction
 - `billing`: Usage tracking and entitlement enforcement
 - `connectors`: External source integrations (Notion, GitHub, etc.)
-- `one-brain`: The `one-brain` command that runs everything on one computer
+- `one-brain`: The `braiine` command that runs everything on one computer
 
 ## Features
 
@@ -129,7 +129,7 @@ Your agent calls `brain_setup_capture` once. It gets a hook script and a hook to
 ## Run it on your own computer
 
 ```bash
-npx one-brain
+npx braiine
 ```
 
 ```bash
@@ -141,7 +141,7 @@ You need Node 22. It runs on macOS and Linux. Windows is not supported yet.
 Connect Claude Code:
 
 ```bash
-claude mcp add one-brain -- npx -y one-brain mcp
+claude mcp add braiine -- npx -y braiine mcp
 ```
 
 Connect other agents with this config:
@@ -149,9 +149,9 @@ Connect other agents with this config:
 ```json
 {
   "mcpServers": {
-    "one-brain": {
+    "braiine": {
       "command": "npx",
-      "args": ["-y", "one-brain", "mcp"]
+      "args": ["-y", "braiine", "mcp"]
     }
   }
 }
@@ -175,26 +175,26 @@ The skill and artifact tools need file storage, so they are hidden on your own c
 
 | Command | What it does |
 |---------|--------------|
-| `one-brain` | Set up if needed, start everything, then show status and how to connect an agent. |
-| `one-brain setup` | Change your email, search mode and extraction settings. |
-| `one-brain status` | Show what is running and how many records you have. |
-| `one-brain stop` | Stop the local server and the database. |
+| `braiine` | Set up if needed, start everything, then show status and how to connect an agent. |
+| `braiine setup` | Change your email, search mode and extraction settings. |
+| `braiine status` | Show what is running and how many records you have. |
+| `braiine stop` | Stop the local server and the database. |
 
 ### What it puts on your computer
 
 - A folder at `~/.one-brain`. Set `ONE_BRAIN_HOME` to put it somewhere else. It takes about 300 MB in text mode and about 700 MB with the built-in model (measured on macOS arm64, 2026-12-17).
 - The folder is private to your account. One Brain makes it that way, and checks it before it reads or runs anything inside. It refuses a folder that another user could change, and a folder whose full path is longer than 90 bytes.
 - Hook files in `~/.config/onebrain`, once your agent sets up auto-capture.
-- A database and a small local server. They keep running in the background until you run `one-brain stop`. The local server listens on a socket file in the One Brain folder and opens no network port.
+- A database and a small local server. They keep running in the background until you run `braiine stop`. The local server listens on a socket file in the One Brain folder and opens no network port.
 
 The first run needs the network and takes about a minute. Auto-capture needs `bash` and `curl`.
 
 ### Remove it
 
-1. Run `one-brain stop`.
+1. Run `braiine stop`.
 2. Delete `~/.one-brain`. This deletes your records.
 3. Remove the hook entries your agent added to its settings. Then delete `~/.config/onebrain`, unless you also use hosted One Brain on this computer. Its hook files live there too.
-4. Run `npm uninstall -g one-brain`.
+4. Run `npm uninstall -g braiine`.
 
 It is free to run on your own computer or your own server.
 
@@ -369,7 +369,7 @@ one_brain/
 │   ├── storage/             # S3 abstraction
 │   ├── billing/             # Usage tracking
 │   ├── connectors/          # External integrations
-│   └── one-brain/           # The one-brain command
+│   └── one-brain/           # The braiine command
 ├── eval_harness/            # Release-gated evals
 ├── infra/migrations/        # Raw SQL migrations
 └── docs/                    # Architecture + planning
@@ -409,7 +409,7 @@ One Brain supports three embedding providers:
 **Local:**
 - A small model, `Xenova/all-MiniLM-L6-v2`, that runs on the machine
 - No API key, and no text leaves the machine
-- The `one-brain` command installs its runtime and turns it on when you pick the built-in search mode. It sets `EMBEDDING_PROVIDER=local` and `ONE_BRAIN_EMBED_RUNTIME`, the folder where `@huggingface/transformers` is installed
+- The `braiine` command installs its runtime and turns it on when you pick the built-in search mode. It sets `EMBEDDING_PROVIDER=local` and `ONE_BRAIN_EMBED_RUNTIME`, the folder where `@huggingface/transformers` is installed
 
 Set `EMBEDDING_PROVIDER=openai` and provide `OPENAI_API_KEY` to use OpenAI embeddings.
 
@@ -515,7 +515,7 @@ docker compose up -d
 - ✅ Memory tiers (session/user/org)
 - ✅ Convention cascading
 - ✅ CI/CD pipeline
-- ✅ One command to run it on your own computer (`npx one-brain`)
+- ✅ One command to run it on your own computer (`npx braiine`)
 - ✅ Built-in embedding model that needs no API key
 - ✅ Auto-capture from agent hooks, with extraction from agent sessions
 

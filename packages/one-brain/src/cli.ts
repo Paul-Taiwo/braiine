@@ -7,11 +7,11 @@ const FIRST_RUN_MESSAGE = "Setting up. The first run downloads the database and 
 const STOPPED_MESSAGE = "The local server and the database are stopped.";
 const CLI_LOG = "cli.log";
 const HELP_LINES = [
-  "one-brain          Set up if needed, start everything, then show status and how to connect an agent.",
-  "one-brain mcp      Run the MCP server for an agent over standard input and output.",
-  "one-brain setup    Change your email, search mode and extraction settings.",
-  "one-brain status   Show what is running and how many records you have.",
-  "one-brain stop     Stop the local server and the database.",
+  "braiine          Set up if needed, start everything, then show status and how to connect an agent.",
+  "braiine mcp      Run the MCP server for an agent over standard input and output.",
+  "braiine setup    Change your email, search mode and extraction settings.",
+  "braiine status   Show what is running and how many records you have.",
+  "braiine stop     Stop the local server and the database.",
 ];
 
 function say(lines: string[], stream: NodeJS.WriteStream = process.stdout): void {

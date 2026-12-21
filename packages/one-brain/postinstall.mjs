@@ -17,6 +17,6 @@ try {
   }
 } catch (error) {
   const reason = error instanceof Error ? error.message : String(error);
-  process.stderr.write(`one-brain could not fetch what it needs now (${reason}). It will try again on first run.\n`);
+  process.stderr.write(`braiine could not fetch what it needs now (${reason}). It will try again on first run.\n`);
 }
 process.exit(0);

@@ -24,7 +24,7 @@ function makeWritable(root: string): void {
   }
 }
 
-describe.skipIf(process.env.ONE_BRAIN_E2E !== "1")("one-brain bundle", () => {
+describe.skipIf(process.env.ONE_BRAIN_E2E !== "1")("braiine bundle", () => {
   let tmp = "";
   const harness = createHarness();
 
@@ -41,7 +41,7 @@ describe.skipIf(process.env.ONE_BRAIN_E2E !== "1")("one-brain bundle", () => {
 
   it("runs, writes and searches from a read-only install with install scripts off", async () => {
     execFileSync("npm", ["pack", "--ignore-scripts=false", "--pack-destination", tmp], { cwd: packageDir, stdio: "pipe" });
-    const tarball = join(tmp, `one-brain-${version}.tgz`);
+    const tarball = join(tmp, `braiine-${version}.tgz`);
     execFileSync("npm", ["install", "--ignore-scripts", "--prefix", tmp, tarball], { stdio: "pipe" });
     const modules = join(tmp, "node_modules");
     makeWritable(modules);
@@ -49,11 +49,11 @@ describe.skipIf(process.env.ONE_BRAIN_E2E !== "1")("one-brain bundle", () => {
 
     const before = listing(modules);
     const env = { PATH: process.env.PATH, HOME: join(tmp, "no-home") };
-    const output = execFileSync(join(modules, ".bin", "one-brain"), ["--version"], { env, encoding: "utf8" });
+    const output = execFileSync(join(modules, ".bin", "braiine"), ["--version"], { env, encoding: "utf8" });
 
     expect(output.trim()).toBe(version);
 
-    const agent = harness.start(harness.track(makeHome()), join(modules, "one-brain", "dist", "cli.cjs"));
+    const agent = harness.start(harness.track(makeHome()), join(modules, "braiine", "dist", "cli.cjs"));
     await agent.initialize();
     await agent.write("fact-1");
     expect(await agent.searchUntilFound()).toContain("Railway");

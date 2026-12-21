@@ -19,10 +19,10 @@ if ! command -v npm >/dev/null 2>&1; then
   exit 1
 fi
 
-if ! npm install -g one-brain; then
+if ! npm install -g braiine; then
   echo "The install failed. A permissions error usually means npm's global folder needs fixing: see https://docs.npmjs.com/resolving-eacces-permissions-errors-when-installing-packages-globally." >&2
   exit 1
 fi
 
 echo "One Brain is installed. Run this next:"
-echo "one-brain"
+echo "braiine"

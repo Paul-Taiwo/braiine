@@ -16,7 +16,7 @@ export const DATABASE_USER = "onebrain";
 export const DATABASE_NAME = "onebrain";
 const DOWNLOAD_IDLE_MS = 30_000;
 const BIN_MODE = 0o755;
-const DOWNLOAD_FAILED = "Could not download the database program. Check your connection and run one-brain again.";
+const DOWNLOAD_FAILED = "Could not download the database program. Check your connection and run braiine again.";
 const CHECKSUM_FAILED = "The pg0 download did not match its checksum. Nothing was installed.";
 
 const run = promisify(execFile);

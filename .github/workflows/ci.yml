@@ -106,11 +106,11 @@ jobs:
       - name: Install lsof
         run: command -v lsof || sudo apt-get install -y lsof
 
-      - name: Build one-brain
-        run: pnpm --filter one-brain build
+      - name: Build braiine
+        run: pnpm --filter braiine build
 
       - name: Migrate the test database
         run: pnpm migration:up
 
-      - name: Test one-brain
-        run: ONE_BRAIN_E2E=1 ONE_BRAIN_TEST_SCHEMA_PREPARED=1 pnpm --filter one-brain test
+      - name: Test braiine
+        run: ONE_BRAIN_E2E=1 ONE_BRAIN_TEST_SCHEMA_PREPARED=1 pnpm --filter braiine test

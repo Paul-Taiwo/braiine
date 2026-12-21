@@ -4,7 +4,7 @@ const DRAIN_POLL_MS = 250;
 const SETTLE_POLL_MS = 2000;
 const OPEN_STATUSES = ["pending", "dispatching"];
 const VECTOR_QUEUE = "vector-index";
-const REEMBED_INCOMPLETE_MESSAGE = "Some records could not be re-embedded. Run: one-brain setup";
+const REEMBED_INCOMPLETE_MESSAGE = "Some records could not be re-embedded. Run: braiine setup";
 
 export type Settled = "done" | "dead" | "timeout";
 

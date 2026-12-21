@@ -36,9 +36,9 @@ const EXTRACTION_OFF_MESSAGE = "Extraction stays off because there is no OpenAI 
 const BAD_EMAIL_MESSAGE = "That does not look like an email.";
 const EMAIL_SKIPPED_MESSAGE = "Email skipped.";
 const REEMBED_MESSAGE = "Re-embedding your records. This can take a while.";
-const STARTUP_DEAD_MESSAGE = "Re-embed stopped: some records could not be embedded. Run: one-brain setup";
-const STARTUP_TIMEOUT_MESSAGE = `Re-embed did not finish within ${STARTUP_WAIT_LIMIT_MS / MS_PER_HOUR} hours. Run: one-brain setup`;
-const STARTUP_FAILED_MESSAGE = "Re-embed watch failed. Run: one-brain setup";
+const STARTUP_DEAD_MESSAGE = "Re-embed stopped: some records could not be embedded. Run: braiine setup";
+const STARTUP_TIMEOUT_MESSAGE = `Re-embed did not finish within ${STARTUP_WAIT_LIMIT_MS / MS_PER_HOUR} hours. Run: braiine setup`;
+const STARTUP_FAILED_MESSAGE = "Re-embed watch failed. Run: braiine setup";
 const UNCHANGED_MESSAGE = "Nothing changed.";
 const CONNECT_CLAUDE_MESSAGE = "Connect Claude Code:";
 const CONNECT_OTHERS_MESSAGE = "Connect other agents with this config:";
@@ -116,13 +116,13 @@ export function applyAnswers(config: LocalConfig, answers: SetupAnswers): { conf
 export function connectLines(): string[] {
   return [
     CONNECT_CLAUDE_MESSAGE,
-    "claude mcp add one-brain -- npx -y one-brain mcp",
+    "claude mcp add braiine -- npx -y braiine mcp",
     CONNECT_OTHERS_MESSAGE,
     "{",
     '  "mcpServers": {',
-    '    "one-brain": {',
+    '    "braiine": {',
     '      "command": "npx",',
-    '      "args": ["-y", "one-brain", "mcp"]',
+    '      "args": ["-y", "braiine", "mcp"]',
     "    }",
     "  }",
     "}",

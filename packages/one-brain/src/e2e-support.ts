@@ -176,7 +176,7 @@ export class SetupSession {
     this.done = new Promise<SetupResult>((resolveDone, reject) => {
       const timer = setTimeout(() => {
         this.kill();
-        reject(new Error(`one-brain setup did not finish. Output: ${this.output}`));
+        reject(new Error(`braiine setup did not finish. Output: ${this.output}`));
       }, SETUP_TIMEOUT_MS);
       this.child.once("exit", (status) => {
         clearTimeout(timer);
