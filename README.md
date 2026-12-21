@@ -1,12 +1,12 @@
-# One Brain
+# Braiine
 
 **A continuity operating layer for AI agents**
 
-One Brain is a remote MCP (Model Context Protocol) server that provides durable, typed memory for AI coding agents. It enables seamless work continuity across sessions, tools, and teams through policy-governed storage, hybrid retrieval, and multi-tenant isolation.
+Braiine is a remote MCP (Model Context Protocol) server that provides durable, typed memory for AI coding agents. It enables seamless work continuity across sessions, tools, and teams through policy-governed storage, hybrid retrieval, and multi-tenant isolation.
 
-## Why One Brain?
+## Why Braiine?
 
-AI agents lose context when sessions end. One Brain solves this by giving agents persistent memory that survives restarts, enables handoffs between agents or humans, and maintains strict access control for multi-tenant deployments.
+AI agents lose context when sessions end. Braiine solves this by giving agents persistent memory that survives restarts, enables handoffs between agents or humans, and maintains strict access control for multi-tenant deployments.
 
 **Key capabilities:**
 - **17 MCP tools** for context retrieval, fact storage, decision tracking, task management, and handoff state
@@ -111,11 +111,11 @@ AI agents lose context when sessions end. One Brain solves this by giving agents
 
 ### Auto-capture
 
-Your agent calls `brain_setup_capture` once. It gets a hook script and a hook token, and installs them with your approval. From then on the agent's hooks send each event to One Brain.
+Your agent calls `brain_setup_capture` once. It gets a hook script and a hook token, and installs them with your approval. From then on the agent's hooks send each event to Braiine.
 
 - The hook hands the event to a background process and returns at once, so it does not slow the agent down.
 - The hook needs `bash` and `curl`.
-- With `OPENAI_API_KEY` set, One Brain turns each session into decisions, facts and tasks. Each extraction also sends up to 40 of the newest records that capture already made for you, so the same thing is not saved twice.
+- With `OPENAI_API_KEY` set, Braiine turns each session into decisions, facts and tasks. Each extraction also sends up to 40 of the newest records that capture already made for you, so the same thing is not saved twice.
 
 ### Retrieval Features
 
@@ -167,7 +167,7 @@ You pick a search mode at setup. These numbers come from a simulated workspace o
 
 Every mode downloads the database program (pg0, from GitHub) and a Prisma runtime (from npm and Prisma's binaries host) when it is installed, or on first run. Text needs no model. The built-in mode also installs a runtime of about 390 MB from npm and a 23 MB model from Hugging Face. The model runs on your machine. The OpenAI mode sends the text of records and searches to OpenAI.
 
-After your agent sets up auto-capture, hooks send what happens in a session to the local server on your computer. With an OpenAI key and a yes at setup, One Brain turns sessions into decisions, facts and tasks.
+After your agent sets up auto-capture, hooks send what happens in a session to the local server on your computer. With an OpenAI key and a yes at setup, Braiine turns sessions into decisions, facts and tasks.
 
 Nothing leaves your machine by default. With an OpenAI key, record text goes to OpenAI for embeddings. If extraction is on, prompts, tool inputs and tool results go to OpenAI too, along with up to 40 of the newest records capture already made. Extraction uses the `gpt-6.1-terra` model, and OpenAI bills your key for it.
 
@@ -182,18 +182,18 @@ The skill and artifact tools need file storage, so they are hidden on your own c
 
 ### What it puts on your computer
 
-- A folder at `~/.one-brain`. Set `ONE_BRAIN_HOME` to put it somewhere else. It takes about 300 MB in text mode and about 700 MB with the built-in model (measured on macOS arm64, 2026-12-17).
-- The folder is private to your account. One Brain makes it that way, and checks it before it reads or runs anything inside. It refuses a folder that another user could change, and a folder whose full path is longer than 90 bytes.
+- A folder at `~/.braiine`. Set `BRAIINE_HOME` to put it somewhere else. It takes about 300 MB in text mode and about 700 MB with the built-in model (measured on macOS arm64, 2026-12-17).
+- The folder is private to your account. Braiine makes it that way, and checks it before it reads or runs anything inside. It refuses a folder that another user could change, and a folder whose full path is longer than 90 bytes.
 - Hook files in `~/.config/onebrain`, once your agent sets up auto-capture.
-- A database and a small local server. They keep running in the background until you run `braiine stop`. The local server listens on a socket file in the One Brain folder and opens no network port.
+- A database and a small local server. They keep running in the background until you run `braiine stop`. The local server listens on a socket file in the Braiine folder and opens no network port.
 
 The first run needs the network and takes about a minute. Auto-capture needs `bash` and `curl`.
 
 ### Remove it
 
 1. Run `braiine stop`.
-2. Delete `~/.one-brain`. This deletes your records.
-3. Remove the hook entries your agent added to its settings. Then delete `~/.config/onebrain`, unless you also use hosted One Brain on this computer. Its hook files live there too.
+2. Delete `~/.braiine`. This deletes your records.
+3. Remove the hook entries your agent added to its settings. Then delete `~/.config/onebrain`, unless you also use hosted Braiine on this computer. Its hook files live there too.
 4. Run `npm uninstall -g braiine`.
 
 It is free to run on your own computer or your own server.
@@ -263,7 +263,7 @@ MCP_DEFAULT_SCOPES=brain.read,brain.write
 
 ### As an MCP Server (stdio)
 
-The primary use case is running One Brain as an MCP server that AI agents connect to.
+The primary use case is running Braiine as an MCP server that AI agents connect to.
 
 **1. Configure your MCP client**
 
@@ -307,9 +307,9 @@ For Claude Code, add to `~/.config/claude/claude_desktop_config.json`:
 
 **2. Start your MCP client**
 
-The client will automatically spawn the One Brain MCP server and communicate via stdio.
+The client will automatically spawn the Braiine MCP server and communicate via stdio.
 
-**3. Use One Brain tools**
+**3. Use Braiine tools**
 
 Your agent can now use tools like:
 - `brain.context_packet` to load session context
@@ -393,7 +393,7 @@ pnpm m3:eval         # Run evaluation harness
 
 ### Embedding Providers
 
-One Brain supports three embedding providers:
+Braiine supports three embedding providers:
 
 **Deterministic (default):**
 - Hash-based vectors, no external API
@@ -409,7 +409,7 @@ One Brain supports three embedding providers:
 **Local:**
 - A small model, `Xenova/all-MiniLM-L6-v2`, that runs on the machine
 - No API key, and no text leaves the machine
-- The `braiine` command installs its runtime and turns it on when you pick the built-in search mode. It sets `EMBEDDING_PROVIDER=local` and `ONE_BRAIN_EMBED_RUNTIME`, the folder where `@huggingface/transformers` is installed
+- The `braiine` command installs its runtime and turns it on when you pick the built-in search mode. It sets `EMBEDDING_PROVIDER=local` and `BRAIINE_EMBED_RUNTIME`, the folder where `@huggingface/transformers` is installed
 
 Set `EMBEDDING_PROVIDER=openai` and provide `OPENAI_API_KEY` to use OpenAI embeddings.
 
@@ -432,7 +432,7 @@ pnpm migration:check
 
 ### Evaluation Harness
 
-One Brain includes a release-gated evaluation harness. A release passes only when every gate below passes.
+Braiine includes a release-gated evaluation harness. A release passes only when every gate below passes.
 
 **Current gates:**
 - **Safety:** 0 scope leaks (tenant isolation) and 0 PII violations
@@ -479,7 +479,7 @@ Optional:
 
 ### Railway Deployment
 
-One Brain deploys easily to Railway:
+Braiine deploys easily to Railway:
 
 1. Connect your GitHub repository
 2. Set environment variables in Railway dashboard
@@ -496,7 +496,7 @@ See `docs/ops/railway-deployment.md` for detailed instructions.
 # Start PostgreSQL and Redis
 docker compose up -d
 
-# Build and run One Brain services
+# Build and run Braiine services
 # (Add custom Dockerfile for production deployment)
 ```
 
@@ -548,12 +548,12 @@ Copyright (c) 2026 Paul Taiwo
 
 ## Citation
 
-If you use One Brain in your research or project, please cite:
+If you use Braiine in your research or project, please cite:
 
 ```bibtex
-@software{taiwo2026onebrain,
+@software{taiwo2026braiine,
   author = {Taiwo, Paul},
-  title = {One Brain: A Continuity Operating Layer for AI Agents},
+  title = {Braiine: A Continuity Operating Layer for AI Agents},
   year = {2026},
   url = {https://github.com/Paul-Taiwo/one_brain}
 }

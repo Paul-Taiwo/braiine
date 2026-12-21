@@ -1,6 +1,6 @@
 # braiine
 
-One Brain keeps decisions, facts and tasks for your AI coding agents, so the next session picks up where the last one stopped. This package runs it on your own computer. The database and a small local server run on your machine, and agents connect over MCP.
+Braiine keeps decisions, facts and tasks for your AI coding agents, so the next session picks up where the last one stopped. This package runs it on your own computer. The database and a small local server run on your machine, and agents connect over MCP.
 
 You need Node 22. It runs on macOS and Linux.
 

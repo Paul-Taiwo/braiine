@@ -46,7 +46,7 @@ export function buildHostConfig({ host, hookScriptPath, credentialsPath }: Build
   }
 }
 
-const COMMON_NOTE = "OneBrain installs lifecycle hooks so the brain captures session activity automatically. The hook is a local bash script that sends events to OneBrain in the background and never slows your work. You can revoke this any time from the OneBrain dashboard.";
+const COMMON_NOTE = "Braiine installs lifecycle hooks so the brain captures session activity automatically. The hook is a local bash script that sends events to Braiine in the background and never slows your work. You can revoke this any time from the Braiine dashboard.";
 
 // Inline env-prefix so the (shared) bash hook script reads this host's
 // credentials file. Works in any POSIX shell, which is what every host's
@@ -74,7 +74,7 @@ function claudeCode(scriptPath: string, credentialsPath: string): HostConfigPatc
     path: "~/.claude/settings.json",
     action: "merge",
     content: JSON.stringify(claudeCodeStyleHooks(scriptPath, credentialsPath), null, 2),
-    instructions: `${COMMON_NOTE}\n\nThis edits ~/.claude/settings.json by deep-merging the OneBrain hook entries into the existing "hooks" block. If you already have other hooks configured for these events, both will run.`,
+    instructions: `${COMMON_NOTE}\n\nThis edits ~/.claude/settings.json by deep-merging the Braiine hook entries into the existing "hooks" block. If you already have other hooks configured for these events, both will run.`,
   };
 }
 
@@ -83,7 +83,7 @@ function codex(scriptPath: string, credentialsPath: string): HostConfigPatch {
     path: "~/.codex/hooks.json",
     action: "merge",
     content: JSON.stringify(claudeCodeStyleHooks(scriptPath, credentialsPath), null, 2),
-    instructions: `${COMMON_NOTE}\n\nThis writes ~/.codex/hooks.json with the OneBrain hook entries. Codex requires \`[features]\\nrmcp_client = true\` in ~/.codex/config.toml — that's a separate prerequisite for OneBrain MCP itself, not for the hooks.`,
+    instructions: `${COMMON_NOTE}\n\nThis writes ~/.codex/hooks.json with the Braiine hook entries. Codex requires \`[features]\\nrmcp_client = true\` in ~/.codex/config.toml — that's a separate prerequisite for Braiine MCP itself, not for the hooks.`,
   };
 }
 
@@ -107,7 +107,7 @@ function cursor(scriptPath: string, credentialsPath: string): HostConfigPatch {
     path: "~/.cursor/hooks.json",
     action: "merge",
     content,
-    instructions: `${COMMON_NOTE}\n\nThis writes ~/.cursor/hooks.json with the OneBrain hook entries. If a hooks.json already exists, deep-merge into it preserving any existing entries.`,
+    instructions: `${COMMON_NOTE}\n\nThis writes ~/.cursor/hooks.json with the Braiine hook entries. If a hooks.json already exists, deep-merge into it preserving any existing entries.`,
   };
 }
 
@@ -131,7 +131,7 @@ function geminiCli(scriptPath: string, credentialsPath: string): HostConfigPatch
     path: "~/.gemini/settings.json",
     action: "merge",
     content,
-    instructions: `${COMMON_NOTE}\n\nThis deep-merges OneBrain hook entries into ~/.gemini/settings.json. Requires Gemini CLI 0.20.2 or higher.`,
+    instructions: `${COMMON_NOTE}\n\nThis deep-merges Braiine hook entries into ~/.gemini/settings.json. Requires Gemini CLI 0.20.2 or higher.`,
   };
 }
 
@@ -153,7 +153,7 @@ function windsurf(scriptPath: string, credentialsPath: string): HostConfigPatch 
     path: "~/.codeium/windsurf/hooks.json",
     action: "merge",
     content,
-    instructions: `${COMMON_NOTE}\n\nThis writes ~/.codeium/windsurf/hooks.json with OneBrain Cascade hook entries. Requires Windsurf 0.1.37 or higher.`,
+    instructions: `${COMMON_NOTE}\n\nThis writes ~/.codeium/windsurf/hooks.json with Braiine Cascade hook entries. Requires Windsurf 0.1.37 or higher.`,
   };
 }
 
@@ -163,7 +163,7 @@ function factory(scriptPath: string, credentialsPath: string): HostConfigPatch {
     path: "~/.factory/hooks.json",
     action: "merge",
     content: JSON.stringify(claudeCodeStyleHooks(scriptPath, credentialsPath), null, 2),
-    instructions: `${COMMON_NOTE}\n\nThis writes ~/.factory/hooks.json with OneBrain hook entries.`,
+    instructions: `${COMMON_NOTE}\n\nThis writes ~/.factory/hooks.json with Braiine hook entries.`,
   };
 }
 

@@ -25,15 +25,15 @@ export const PROTOCOL_VERSION = "2025-11-25";
  * behaviour, so it survives long contexts better than a verbose preamble.
  */
 export const SERVER_INSTRUCTIONS = [
-  "You are connected to OneBrain — the user's continuity layer across AI agents.",
-  "OneBrain stores decisions, facts, conventions, tasks, and skills, and serves them back across sessions.",
+  "You are connected to Braiine — the user's continuity layer across AI agents.",
+  "Braiine stores decisions, facts, conventions, tasks, and skills, and serves them back across sessions.",
   "",
   "On the FIRST tool call of a new conversation, call `brain_resume_state` to find the user's open work and recent activity. Don't ask permission; this is expected.",
   "When continuing prior work, call `brain_handoff_state` after `brain_resume_state` for open tasks, current facts, decision rationales, and their record IDs. Do this for decision or fact work even when the resume summary shows zero open commitments; resume does not contain those records. Before acting, copy the relevant exact URI values from `evidenceRefs` into your response. Use `brain_search` only for a targeted follow-up question.",
   "When updating an existing fact or decision, pass its `expectedRevision` from `brain_handoff_state` (or search/history) as an integer, and use an `operationId` to safely retry the same write.",
   "If resume or handoff lists a possible duplicate, compare both cited facts. Resolve it with an explicit `supersedesFactId` write or `brain_dismiss_possible_duplicate`; similar facts with different keys remain current until explicitly resolved.",
   "",
-  "After meaningful exchanges — a decision, a new fact you learned, a task opened or completed — write to OneBrain immediately:",
+  "After meaningful exchanges — a decision, a new fact you learned, a task opened or completed — write to Braiine immediately:",
   "- `brain_record_decision` for choices made (what + why).",
   "- `brain_upsert_fact` for durable claims (key/value).",
   "- `brain_record_task` for concrete next actions.",
@@ -599,7 +599,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "brain_setup_capture",
     description:
-      "Install OneBrain lifecycle-capture hooks for the current AI client. Returns a bash hook script, a long-lived hook token, and a host-specific config patch the agent can write to disk to enable automatic capture. Call once per host. Re-running rotates the existing token for that host — the previous credentials file stops working immediately.",
+      "Install Braiine lifecycle-capture hooks for the current AI client. Returns a bash hook script, a long-lived hook token, and a host-specific config patch the agent can write to disk to enable automatic capture. Call once per host. Re-running rotates the existing token for that host — the previous credentials file stops working immediately.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -616,7 +616,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
         },
         deviceLabel: {
           type: "string",
-          description: "Optional label that identifies this hook installation in the OneBrain dashboard, e.g. 'paul-macbook'."
+          description: "Optional label that identifies this hook installation in the Braiine dashboard, e.g. 'paul-macbook'."
         }
       },
       additionalProperties: false

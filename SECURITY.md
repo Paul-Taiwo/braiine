@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-One Brain is currently in active development. Security updates will be applied to the latest version on the `main` branch.
+Braiine is currently in active development. Security updates will be applied to the latest version on the `main` branch.
 
 | Version | Supported          |
 | ------- | ------------------ |
@@ -10,7 +10,7 @@ One Brain is currently in active development. Security updates will be applied t
 
 ## Reporting a Vulnerability
 
-If you discover a security vulnerability in One Brain, please report it responsibly.
+If you discover a security vulnerability in Braiine, please report it responsibly.
 
 **Please do not open a public GitHub issue for security vulnerabilities.**
 
@@ -32,7 +32,7 @@ Send an email to **ayopaulot@gmail.com** with:
 
 ### Security Best Practices for Deployment
 
-When deploying One Brain in production:
+When deploying Braiine in production:
 
 1. **Environment Variables**: Never commit `.env` files or hardcode secrets
 2. **JWT Secret**: Use a strong, randomly generated `JWT_SECRET` (minimum 32 bytes)
@@ -82,11 +82,11 @@ node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 
 ## Responsible Disclosure
 
-We appreciate the security research community's efforts to improve One Brain's security. We commit to:
+We appreciate the security research community's efforts to improve Braiine's security. We commit to:
 
 - Acknowledging your report promptly
 - Keeping you informed of our progress
 - Crediting you in release notes (if you wish)
 - Not taking legal action against researchers who follow responsible disclosure
 
-Thank you for helping keep One Brain secure!
+Thank you for helping keep Braiine secure!

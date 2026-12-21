@@ -28,7 +28,7 @@ export async function checkRetrievalEntitlement(claims: Claims): Promise<Entitle
   if (enforcementEnabled() && entitlement.status === "dormant") {
     throw new McpToolError(
       "SUBSCRIPTION_REQUIRED",
-      "This workspace's trial has ended and it has no active plan. Retrieval is paused — your data is intact and writes still work. Pick a plan in the OneBrain dashboard to resume."
+      "This workspace's trial has ended and it has no active plan. Retrieval is paused — your data is intact and writes still work. Pick a plan in the Braiine dashboard to resume."
     );
   }
   return entitlement;
@@ -46,7 +46,7 @@ export function applyCreditNotices(tool: string, output: unknown, ent: Entitleme
   if (ent.exhausted) {
     if (Array.isArray(result.hits)) result.hits = result.hits.slice(0, DEGRADED_HIT_LIMIT);
     notices.push(
-      `Monthly retrieval credit limit reached (${ent.creditsUsed.toLocaleString("en-US")}/${ent.creditLimit.toLocaleString("en-US")}). Results are degraded until the period resets — upgrade in the OneBrain dashboard for full results.`
+      `Monthly retrieval credit limit reached (${ent.creditsUsed.toLocaleString("en-US")}/${ent.creditLimit.toLocaleString("en-US")}). Results are degraded until the period resets — upgrade in the Braiine dashboard for full results.`
     );
   } else {
     notices.push(

@@ -39,20 +39,20 @@ let envHome = "";
 let homeBefore: string | undefined;
 
 beforeEach(() => {
-  homeBefore = process.env.ONE_BRAIN_HOME;
+  homeBefore = process.env.BRAIINE_HOME;
   envHome = mkdtempSync(join(tmpdir(), "ob-env-"));
-  process.env.ONE_BRAIN_HOME = envHome;
+  process.env.BRAIINE_HOME = envHome;
 });
 
 afterEach(() => {
-  if (homeBefore === undefined) delete process.env.ONE_BRAIN_HOME;
-  else process.env.ONE_BRAIN_HOME = homeBefore;
+  if (homeBefore === undefined) delete process.env.BRAIINE_HOME;
+  else process.env.BRAIINE_HOME = homeBefore;
   rmSync(envHome, { recursive: true, force: true });
 });
 
 describe("buildEnv", () => {
-  it("puts the absolute real socket path in the MCP URL when ONE_BRAIN_HOME is relative", () => {
-    process.env.ONE_BRAIN_HOME = relative(process.cwd(), envHome);
+  it("puts the absolute real socket path in the MCP URL when BRAIINE_HOME is relative", () => {
+    process.env.BRAIINE_HOME = relative(process.cwd(), envHome);
     expect(buildEnv(config(), {}).ONE_BRAIN_MCP_URL).toBe(`unix:${join(realpathSync(envHome), "server.sock")}`);
   });
 
@@ -110,9 +110,9 @@ describe("buildEnv", () => {
     expect(local.ONE_BRAIN_MCP_TENANT_ID).toBe("tenant-1");
     expect(local.ONE_BRAIN_MCP_ROLES).toBe("owner");
     expect(local.ONE_BRAIN_MCP_URL).toBe(`unix:${paths.serverSocket()}`);
-    expect(local.ONE_BRAIN_EMBED_RUNTIME).toBeTruthy();
-    expect(local.ONE_BRAIN_EMBED_MODELS).toBeTruthy();
-    expect(buildEnv(config({}, "text"), {}).ONE_BRAIN_EMBED_RUNTIME).toBeUndefined();
+    expect(local.BRAIINE_EMBED_RUNTIME).toBeTruthy();
+    expect(local.BRAIINE_EMBED_MODELS).toBeTruthy();
+    expect(buildEnv(config({}, "text"), {}).BRAIINE_EMBED_RUNTIME).toBeUndefined();
   });
 
   it("drops the shell's built-in model and extraction model choices", () => {
@@ -199,7 +199,7 @@ describe("reloadConfig", () => {
 
   beforeEach(() => {
     home = mkdtempSync(join(tmpdir(), "one-brain-env-"));
-    process.env.ONE_BRAIN_HOME = home;
+    process.env.BRAIINE_HOME = home;
     mkdirSync(home, { recursive: true });
   });
 

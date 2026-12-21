@@ -30,14 +30,14 @@ async function serve(handler: Parameters<typeof createServer>[1]): Promise<void>
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "one-brain-pg0-"));
-  previousHome = process.env.ONE_BRAIN_HOME;
-  process.env.ONE_BRAIN_HOME = join(root, ".one-brain");
+  previousHome = process.env.BRAIINE_HOME;
+  process.env.BRAIINE_HOME = join(root, ".braiine");
   requests = 0;
 });
 
 afterEach(async () => {
-  if (previousHome === undefined) delete process.env.ONE_BRAIN_HOME;
-  else process.env.ONE_BRAIN_HOME = previousHome;
+  if (previousHome === undefined) delete process.env.BRAIINE_HOME;
+  else process.env.BRAIINE_HOME = previousHome;
   if (server) {
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));

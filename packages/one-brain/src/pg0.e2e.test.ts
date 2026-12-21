@@ -18,19 +18,19 @@ describe.skipIf(process.env.ONE_BRAIN_E2E !== "1")("pg0 and the runtimes", () =>
 
   beforeAll(() => {
     tmp = mkdtempSync(join(tmpdir(), "ob-pg0-e2e-"));
-    previousHome = process.env.ONE_BRAIN_HOME;
+    previousHome = process.env.BRAIINE_HOME;
     previousPg0Home = process.env.PG0_HOME;
-    process.env.ONE_BRAIN_HOME = join(tmp, "John Smith");
+    process.env.BRAIINE_HOME = join(tmp, "John Smith");
     delete process.env.PG0_HOME;
-    mkdirSync(process.env.ONE_BRAIN_HOME, { recursive: true, mode: PRIVATE_DIR_MODE });
+    mkdirSync(process.env.BRAIINE_HOME, { recursive: true, mode: PRIVATE_DIR_MODE });
   });
 
   afterAll(async () => {
     try {
       if (existsSync(paths.pg0Bin())) await stopPg0();
     } finally {
-      if (previousHome === undefined) delete process.env.ONE_BRAIN_HOME;
-      else process.env.ONE_BRAIN_HOME = previousHome;
+      if (previousHome === undefined) delete process.env.BRAIINE_HOME;
+      else process.env.BRAIINE_HOME = previousHome;
       if (previousPg0Home !== undefined) process.env.PG0_HOME = previousPg0Home;
       if (tmp) rmSync(tmp, { recursive: true, force: true });
     }

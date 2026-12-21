@@ -72,7 +72,7 @@ describe("starting the local server without stopping the agent", () => {
     savedArgv = [...process.argv];
     tmp = mkdtempSync(join(tmpdir(), "ob-mcp-"));
     process.env.HOME = join(tmp, "user");
-    process.env.ONE_BRAIN_HOME = join(tmp, ".one-brain");
+    process.env.BRAIINE_HOME = join(tmp, ".braiine");
     ensureHome();
     stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
   });
@@ -123,8 +123,8 @@ describe("starting the local server without stopping the agent", () => {
     writeFileSync(join(loose, "config.json"), JSON.stringify(textConfig()));
     writeFileSync(join(loose, "bin", "pg0"), `#!/bin/sh\ntouch ${JSON.stringify(ran)}\nexit 1\n`, { mode: SCRIPT_MODE });
     chmodSync(loose, LOOSE_MODE);
-    process.env.ONE_BRAIN_HOME = join(tmp, "link-loose");
-    symlinkSync(loose, process.env.ONE_BRAIN_HOME);
+    process.env.BRAIINE_HOME = join(tmp, "link-loose");
+    symlinkSync(loose, process.env.BRAIINE_HOME);
     await expect(runMcp()).rejects.toThrow(HomeRefusedError);
     expect(existsSync(ran)).toBe(false);
     expect(mocks.startStdioServer).not.toHaveBeenCalled();

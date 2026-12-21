@@ -135,15 +135,15 @@ function localConfig(overrides: Partial<adapter.EmbeddingConfig> = {}): adapter.
 describe("local embedding provider", () => {
   afterEach(() => {
     fakeCalls.length = 0;
-    delete process.env.ONE_BRAIN_EMBED_RUNTIME;
-    delete process.env.ONE_BRAIN_EMBED_MODELS;
+    delete process.env.BRAIINE_EMBED_RUNTIME;
+    delete process.env.BRAIINE_EMBED_MODELS;
     delete process.env.LOCAL_EMBEDDING_MODEL;
   });
 
   it("reads EMBEDDING_PROVIDER=local", () => {
     process.env.EMBEDDING_PROVIDER = "local";
-    process.env.ONE_BRAIN_EMBED_RUNTIME = "/runtime";
-    process.env.ONE_BRAIN_EMBED_MODELS = "/models";
+    process.env.BRAIINE_EMBED_RUNTIME = "/runtime";
+    process.env.BRAIINE_EMBED_MODELS = "/models";
     const config = adapter.loadEmbeddingConfig();
     expect(config.provider).toBe("local");
     expect(config.localModel).toBe("Xenova/all-MiniLM-L6-v2");

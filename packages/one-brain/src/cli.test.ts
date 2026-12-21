@@ -39,14 +39,14 @@ vi.mock("./runtime.js", async (importOriginal) => ({
 }));
 
 describe("the command dispatch", () => {
-  const savedHome = process.env.ONE_BRAIN_HOME;
+  const savedHome = process.env.BRAIINE_HOME;
   let root = "";
   let out = "";
   let err = "";
 
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), "one-brain-cli-"));
-    process.env.ONE_BRAIN_HOME = join(root, ".one-brain");
+    process.env.BRAIINE_HOME = join(root, ".braiine");
     out = "";
     err = "";
     mocks.ensureReady.mockRejectedValue(new Error("stopped before the work"));
@@ -62,8 +62,8 @@ describe("the command dispatch", () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
-    if (savedHome === undefined) delete process.env.ONE_BRAIN_HOME;
-    else process.env.ONE_BRAIN_HOME = savedHome;
+    if (savedHome === undefined) delete process.env.BRAIINE_HOME;
+    else process.env.BRAIINE_HOME = savedHome;
     rmSync(root, { recursive: true, force: true });
   });
 
@@ -91,7 +91,7 @@ describe("the command dispatch", () => {
       expect(out).toBe("");
     }
     expect(await main([], "win32", NODE)).toBe(1);
-    expect(existsSync(process.env.ONE_BRAIN_HOME ?? "")).toBe(false);
+    expect(existsSync(process.env.BRAIINE_HOME ?? "")).toBe(false);
   });
 
   it("refuses a Node older than 22, for every command, before touching anything", async () => {
@@ -101,7 +101,7 @@ describe("the command dispatch", () => {
     expect(await main([], "linux", OLD_NODE)).toBe(1);
     expect(out).toBe("");
     expect(mocks.ensureReady).not.toHaveBeenCalled();
-    expect(existsSync(process.env.ONE_BRAIN_HOME ?? "")).toBe(false);
+    expect(existsSync(process.env.BRAIINE_HOME ?? "")).toBe(false);
   });
 
   function addPg0(): void {
@@ -128,7 +128,7 @@ describe("the command dispatch", () => {
 
   function runCommand(command: string, home: string) {
     return spawnSync(process.execPath, ["--import", "tsx", join(__dirname, "cli.ts"), command], {
-      env: { ...process.env, ONE_BRAIN_HOME: home },
+      env: { ...process.env, BRAIINE_HOME: home },
       input: "",
       encoding: "utf8",
       timeout: COMMAND_LIMIT_MS,

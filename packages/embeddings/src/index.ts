@@ -69,8 +69,8 @@ export function loadEmbeddingConfig(): EmbeddingConfig {
     openaiBaseUrl: process.env.OPENAI_BASE_URL,
     openaiModel: process.env.OPENAI_EMBEDDING_MODEL ?? "text-embedding-3-small",
     localModel: process.env.LOCAL_EMBEDDING_MODEL ?? DEFAULT_LOCAL_EMBEDDING_MODEL,
-    localRuntimeDir: process.env.ONE_BRAIN_EMBED_RUNTIME,
-    localModelDir: process.env.ONE_BRAIN_EMBED_MODELS,
+    localRuntimeDir: process.env.BRAIINE_EMBED_RUNTIME,
+    localModelDir: process.env.BRAIINE_EMBED_MODELS,
     localEmbeddingSocket: process.env.LOCAL_EMBEDDING_SOCKET,
     dim: Number(process.env.EMBEDDING_DIM ?? String(DEFAULT_EMBEDDING_DIM))
   };

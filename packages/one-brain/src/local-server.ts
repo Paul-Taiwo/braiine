@@ -74,7 +74,7 @@ function publish(bound: string, socket: string): void {
   } catch (error) {
     if (!NO_HARD_LINKS.includes(String(codeOf(error)))) throw error;
     throw new HomeRefusedError(
-      `The One Brain folder ${homeDir()} is on a file system that cannot hard-link its socket, so set ONE_BRAIN_HOME to a folder on a local disk.`,
+      `The Braiine folder ${homeDir()} is on a file system that cannot hard-link its socket, so set BRAIINE_HOME to a folder on a local disk.`,
       { cause: error },
     );
   }
