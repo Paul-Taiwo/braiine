@@ -26,7 +26,7 @@ const HOST_LABELS: Record<HookHost, string> = {
 };
 
 interface RuntimeUrls {
-  /** Public MCP endpoint, e.g. https://mcp.onebrain.ai/mcp. */
+  /** Public MCP endpoint, e.g. https://mcp.example.com/mcp. */
   mcpUrl: string;
 }
 

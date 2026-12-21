@@ -24,8 +24,20 @@ vi.mock('resend', () => ({ Resend: class {
 import { EmailService } from './email.service.js';
 
 const runnerNodeEnv = process.env.NODE_ENV;
-const envNames = ['RESEND_API_KEY', 'EMAIL_SMTP_URL', 'EMAIL_FROM', 'NODE_ENV'] as const;
+const envNames = ['RESEND_API_KEY', 'EMAIL_SMTP_URL', 'EMAIL_FROM', 'EMAIL_SUPPORT_ADDRESS', 'NODE_ENV'] as const;
 const savedEnv = Object.fromEntries(envNames.map((name) => [name, process.env[name]]));
+
+const hostedEnvironments = ['staging', 'production', 'unset'];
+
+function enter(environment: string): void {
+  if (environment === 'unset') delete process.env.NODE_ENV;
+  else process.env.NODE_ENV = environment;
+}
+
+function configureAddresses(): void {
+  process.env.EMAIL_FROM = 'Team <team@example.test>';
+  process.env.EMAIL_SUPPORT_ADDRESS = 'help@example.test';
+}
 
 beforeEach(() => {
   for (const name of envNames) delete process.env[name];
@@ -157,6 +169,7 @@ describe('EmailService provider selection and fallback', () => {
   it('redacts recipient and links from a configured provider error in staging', async () => {
     process.env.NODE_ENV = 'staging';
     process.env.RESEND_API_KEY = 'resend-key';
+    configureAddresses();
     mocks.resendSend.mockResolvedValue({ data: null, error: {
       name: 'delivery_error', message: 'Rejected private@example.test at https://mail.test/secret-token',
     } });
@@ -176,6 +189,7 @@ describe('EmailService provider selection and fallback', () => {
   it('redacts recipient and links from an SMTP error in production', async () => {
     process.env.NODE_ENV = 'production';
     process.env.EMAIL_SMTP_URL = 'smtp://example.test';
+    configureAddresses();
     mocks.sendMail.mockRejectedValue(new Error('Rejected private@example.test at https://mail.test/secret-token'));
     const error = vi.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
     const service = new EmailService();
@@ -200,4 +214,49 @@ describe('EmailService provider selection and fallback', () => {
     expect(mocks.createTestAccount).not.toHaveBeenCalled();
     },
   );
+});
+
+describe('EmailService sender and support address', () => {
+  it('sends from the configured sender and names the configured support address', async () => {
+    enter('production');
+    process.env.RESEND_API_KEY = 'resend-key';
+    configureAddresses();
+    const service = new EmailService();
+    await service.onModuleInit();
+    await service.sendVerificationEmail('person@example.test', 'Person', 'https://app.test/verify/token');
+    const [sent] = mocks.resendSend.mock.calls[0];
+    expect(sent.from).toBe('Team <team@example.test>');
+    expect(sent.html).toContain('mailto:help@example.test');
+  });
+
+  it('keeps a local email on a reserved domain when nothing is configured', async () => {
+    const service = new EmailService();
+    await service.onModuleInit();
+    await service.sendVerificationEmail('person@example.test', 'Person', 'https://app.test/verify/token');
+    const [sent] = mocks.sendMail.mock.calls[0];
+    expect(sent.from).toBe('OneBrain <noreply@example.com>');
+    expect(sent.html).toContain('mailto:support@example.com');
+  });
+
+  it.each(hostedEnvironments)('rejects %s startup without a sender', async (environment) => {
+    enter(environment);
+    process.env.RESEND_API_KEY = 'resend-key';
+    process.env.EMAIL_SUPPORT_ADDRESS = 'help@example.test';
+    await expect(new EmailService().onModuleInit()).rejects.toThrow('EMAIL_FROM env var is required');
+  });
+
+  it.each(hostedEnvironments)('rejects %s startup without a support address', async (environment) => {
+    enter(environment);
+    process.env.RESEND_API_KEY = 'resend-key';
+    process.env.EMAIL_FROM = 'Team <team@example.test>';
+    await expect(new EmailService().onModuleInit()).rejects.toThrow('EMAIL_SUPPORT_ADDRESS env var is required');
+  });
+
+  it('rejects a support address that is not a plain address', async () => {
+    enter('production');
+    process.env.RESEND_API_KEY = 'resend-key';
+    process.env.EMAIL_FROM = 'Team <team@example.test>';
+    process.env.EMAIL_SUPPORT_ADDRESS = 'Help <help@example.test>';
+    await expect(new EmailService().onModuleInit()).rejects.toThrow('EMAIL_SUPPORT_ADDRESS must be a plain email address');
+  });
 });

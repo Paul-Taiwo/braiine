@@ -1,15 +1,24 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, OnModuleInit } from '@nestjs/common';
+import { settingOrLocalDefault } from '../../infra/environment.js';
 import type { McpConfigDto } from './dto/mcp-config.dto.js';
 
-@Injectable()
-export class ConnectService {
-  async getMcpConfig(tenantId: string): Promise<McpConfigDto> {
-    const MCP_BASE_URL = process.env.ONE_BRAIN_MCP_URL ?? 'https://mcp.onebrain.ai/mcp';
+const LOCAL_MCP_URL = 'http://localhost:3030/mcp';
 
+function mcpBaseUrl(): string {
+  return settingOrLocalDefault('ONE_BRAIN_MCP_URL', LOCAL_MCP_URL);
+}
+
+@Injectable()
+export class ConnectService implements OnModuleInit {
+  onModuleInit(): void {
+    mcpBaseUrl();
+  }
+
+  async getMcpConfig(tenantId: string): Promise<McpConfigDto> {
     return {
       mcpServers: {
         'one-brain': {
-          url: `${MCP_BASE_URL}?tenant=${tenantId}`,
+          url: `${mcpBaseUrl()}?tenant=${tenantId}`,
         },
       },
     };
