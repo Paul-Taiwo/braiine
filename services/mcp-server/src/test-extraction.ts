@@ -5,8 +5,8 @@ import type { Claims } from "@one-brain/contracts";
 import { prisma } from "@one-brain/ingest-service";
 import { resetCaptureStateForTests } from "./capture.js";
 
-const OUTBOX_SETTLE_TIMEOUT_MS = 15_000;
-const OUTBOX_POLL_MS = 50;
+const SETTLE_TIMEOUT_MS = 15_000;
+const SETTLE_POLL_MS = 50;
 const FOREIGN_KEY_VIOLATION = "23503";
 
 const EMPTY_EXTRACTION = JSON.stringify({
@@ -65,16 +65,29 @@ export async function waitFor(condition: () => boolean, timeoutMs = 5000): Promi
   while (!condition() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 25));
 }
 
+async function waitUntilNoneRunning(countRunning: () => Promise<number>, what: string): Promise<void> {
+  const deadline = Date.now() + SETTLE_TIMEOUT_MS;
+  for (;;) {
+    if (await countRunning() === 0) return;
+    if (Date.now() > deadline) throw new Error(`${what} are still being worked on`);
+    await new Promise((resolve) => setTimeout(resolve, SETTLE_POLL_MS));
+  }
+}
+
+async function settleProjections(tenantId: string): Promise<void> {
+  await prisma.$executeRaw`DELETE FROM projection_jobs WHERE tenant_id = ${tenantId} AND status IN ('pending', 'failed')`;
+  await waitUntilNoneRunning(
+    () => prisma.projectionJob.count({ where: { tenantId, status: "processing" } }),
+    `projection jobs for ${tenantId}`
+  );
+}
+
 async function settleOutbox(tenantId: string): Promise<void> {
   await prisma.$executeRaw`DELETE FROM continuity_outbox WHERE tenant_id = ${tenantId} AND status = 'pending'`;
-  const deadline = Date.now() + OUTBOX_SETTLE_TIMEOUT_MS;
-  for (;;) {
-    const [{ n }] = await prisma.$queryRaw<{ n: number }[]>`
-      SELECT count(*)::int AS n FROM continuity_outbox WHERE tenant_id = ${tenantId} AND status = 'dispatching'`;
-    if (n === 0) return;
-    if (Date.now() > deadline) throw new Error(`outbox jobs for ${tenantId} are still being worked on`);
-    await new Promise((resolve) => setTimeout(resolve, OUTBOX_POLL_MS));
-  }
+  await waitUntilNoneRunning(
+    () => prisma.continuityOutbox.count({ where: { tenantId, status: "dispatching" } }),
+    `outbox jobs for ${tenantId}`
+  );
 }
 
 function isForeignKeyViolation(error: unknown): boolean {
@@ -84,6 +97,7 @@ function isForeignKeyViolation(error: unknown): boolean {
 }
 
 export async function deleteTenantRows(tenantId: string): Promise<void> {
+  await settleProjections(tenantId);
   await settleOutbox(tenantId);
   const tables = await prisma.$queryRaw<{ table_name: string }[]>`
     select table_name from information_schema.columns
