@@ -18,7 +18,7 @@
     "h2h:score": "tsx src/score_head_to_head.ts"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.29.0",
+    "@modelcontextprotocol/sdk": "^1.32.0",
     "@one-brain/connectors": "workspace:*",
     "@one-brain/continuity-writes": "workspace:*",
     "@one-brain/embeddings": "workspace:*",
