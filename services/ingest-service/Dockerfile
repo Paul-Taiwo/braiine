@@ -3,7 +3,7 @@
 # OneBrain ingest worker — BullMQ consumers (document-upload, connector-sync)
 # plus the projection-queue sweeper and connector reconcile loop.
 #
-# Build context MUST be the monorepo root (one_brain/), because the
+# Build context MUST be the monorepo root (braiine/), because the
 # ingest-service package depends on workspace siblings via workspace:*.
 #
 # Example (from repo root):
