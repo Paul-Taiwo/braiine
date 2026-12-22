@@ -64,3 +64,53 @@ jobs:
         with:
           name: eval-artifacts
           path: eval_harness/artifacts/latest
+
+  local-mode:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: one_brain
+          POSTGRES_PASSWORD: one_brain
+          POSTGRES_DB: one_brain
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U one_brain -d one_brain"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    env:
+      DATABASE_URL: postgresql://one_brain:one_brain@localhost:55432/one_brain
+      JWT_SECRET: dev-secret
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install
+
+      - name: Install lsof
+        run: command -v lsof || sudo apt-get install -y lsof
+
+      - name: Build braiine
+        run: pnpm --filter braiine build
+
+      - name: Migrate the test database
+        run: pnpm migration:up
+
+      - name: Test braiine
+        run: ONE_BRAIN_E2E=1 ONE_BRAIN_TEST_SCHEMA_PREPARED=1 pnpm --filter braiine test

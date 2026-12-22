@@ -3,6 +3,8 @@ import { prisma } from "@one-brain/ingest-service";
 import type { Claims } from "@one-brain/contracts";
 import { HOOK_TOKEN_PREFIX } from "./issue.js";
 
+const HOOK_CLIENT_PREFIX = "hook:";
+
 export interface VerifiedHookToken {
   id: string;
   userId: string;
@@ -58,13 +60,17 @@ export function toClaims(hook: VerifiedHookToken): Claims {
     sub: hook.userId,
     tenant_id: hook.tenantId,
     personal_tenant_id: hook.personalTenantId ?? undefined,
-    client_id: `hook:${hook.id}`,
+    client_id: `${HOOK_CLIENT_PREFIX}${hook.id}`,
     scopes: hook.scopes,
     roles: ["member"],
     iat: Math.floor(Date.now() / 1000),
     exp: Math.floor(Date.now() / 1000) + 3600,
     jti: `hook-${hook.id}-${Date.now()}`,
   };
+}
+
+export function hookTokenIdOf(claims: Claims): string | null {
+  return claims.client_id?.startsWith(HOOK_CLIENT_PREFIX) ? claims.client_id.slice(HOOK_CLIENT_PREFIX.length) : null;
 }
 
 /**

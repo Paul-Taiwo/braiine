@@ -32,7 +32,36 @@ export async function queueVectorIndex(tx: Prisma.TransactionClient, input: {
 }
 
 type VectorJob = { kind: VectorRecordKind; id: string; revision: number;
-  similarityStrategy?: "auto" | "skip_if_similar" };
+  similarityStrategy?: "auto" | "skip_if_similar"; reembed?: boolean };
+
+export async function queueReembedAll(input: { tenantId: string; generation: number }): Promise<{ queued: number }> {
+  const { tenantId, generation } = input;
+  const [facts, decisions, tasks] = await Promise.all([
+    prisma.fact.findMany({ where: { tenantId, archivedAt: null }, select: { id: true, revision: true } }),
+    prisma.decision.findMany({ where: { tenantId, status: { not: "archived" } }, select: { id: true, revision: true } }),
+    prisma.task.findMany({ where: { tenantId, status: { not: "archived" } }, select: { id: true, revision: true } })
+  ]);
+  const targets = [
+    ...facts.map((row) => ({ kind: "fact" as const, ...row })),
+    ...decisions.map((row) => ({ kind: "decision" as const, ...row })),
+    ...tasks.map((row) => ({ kind: "task" as const, ...row }))
+  ];
+  const now = continuityNow();
+  const result = await prisma.continuityOutbox.createMany({ skipDuplicates: true,
+    data: targets.map(({ kind, id, revision }) => ({
+      id: randomUUID(), tenantId, queueName: "vector-index",
+      jobKey: `${kind}:${id}:${revision}:g${generation}`,
+      payloadJson: { kind, id, revision, reembed: true },
+      availableAt: now, createdAt: now
+    })) });
+  return { queued: result.count };
+}
+
+export async function requeueDeadVectorJobs(tenantId: string): Promise<number> {
+  const result = await prisma.continuityOutbox.updateMany({ where: { tenantId, queueName: "vector-index",
+    status: "dead" }, data: { status: "pending", attempts: 0, availableAt: continuityNow() } });
+  return result.count;
+}
 
 function parseJob(value: Prisma.JsonValue): VectorJob {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid vector job");
@@ -41,7 +70,8 @@ function parseJob(value: Prisma.JsonValue): VectorJob {
   if (typeof value.id !== "string" || !Number.isInteger(value.revision)) throw new Error("Invalid vector target");
   return { kind, id: value.id, revision: value.revision as number,
     similarityStrategy: value.similarityStrategy === "auto" || value.similarityStrategy === "skip_if_similar"
-      ? value.similarityStrategy : undefined };
+      ? value.similarityStrategy : undefined,
+    reembed: value.reembed === true };
 }
 
 async function findCrossKeySimilarity(tx: Prisma.TransactionClient, tenantId: string, id: string, key: string,
@@ -143,6 +173,7 @@ async function processVectorJob(tenantId: string, job: VectorJob, embedding: str
     });
     await upsertVector(tx, { vectorId: hash([tenantId, sourceTable, job.id]), tenantId,
       sourceTable, sourceId: job.id, chunkText: current.text, embedding, metadataJson });
+    if (job.reembed) return;
     if (job.kind !== "fact" || !("similarityEligible" in current)
       || !current.similarityEligible) return;
     const source = await tx.fact.findUniqueOrThrow({ where: { tenantId_id: { tenantId, id: job.id } } });

@@ -3,6 +3,7 @@ import { execSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { prisma } from "@one-brain/db";
+import { withContinuityClock } from "@one-brain/continuity-writes";
 import { processConsolidationQueue } from "@one-brain/ingest-service";
 import { dispatchToolCall } from "./index.js";
 
@@ -65,6 +66,28 @@ describe("capture command identity", () => {
     const first = await dispatchToolCall(request, undefined, { claims });
     const second = await dispatchToolCall(request, undefined, { claims });
     expect((second.output as { eventId: string }).eventId).toBe((first.output as { eventId: string }).eventId);
+  });
+
+  it("stores two captures of one type that arrive at the same instant", async () => {
+    const suffix = randomUUID();
+    const tenantId = `capture-${suffix}`;
+    const ownerId = `owner-${suffix}`;
+    await prisma.tenant.create({ data: { id: tenantId, name: tenantId } });
+    await prisma.user.create({ data: { id: ownerId, email: `${ownerId}@test.local` } });
+    await prisma.userTenantMembership.create({ data: { tenantId, userId: ownerId, role: "owner" } });
+    const now = Math.floor(Date.now() / 1000);
+    const claims = { sub: ownerId, tenant_id: tenantId, roles: ["owner"],
+      scopes: ["brain.read", "brain.write"], iat: now, exp: now + 3600, jti: suffix };
+    const instant = new Date("2026-12-16T10:00:00.000Z");
+    const capture = (text: string) => dispatchToolCall({ tool: "brain_capture_event", input: {
+      tenantId, scope: { scopeType: "org", scopeId: tenantId },
+      eventType: "note.recorded", payload: { text }
+    } }, undefined, { claims });
+    const [first, second] = await withContinuityClock(() => instant, () => Promise.all([capture("first"), capture("second")]));
+    const firstId = (first.output as { eventId: string }).eventId;
+    const secondId = (second.output as { eventId: string }).eventId;
+    expect(secondId).not.toBe(firstId);
+    expect(await prisma.eventLog.count({ where: { id: { in: [firstId, secondId] } } })).toBe(2);
   });
 
   it("uses the authenticated principal for the command and audit", async () => {

@@ -10,6 +10,8 @@ import {
   isHookToken,
   revokeHookToken,
   HOOK_TOKEN_PREFIX,
+  hookTokenIdOf,
+  toClaims,
 } from "./index.js";
 
 beforeAll(async () => {
@@ -97,6 +99,13 @@ describe("hook-auth", () => {
 
     expect(await verifyHookToken(original)).toBeNull();
     expect(await verifyHookToken(rotated!.raw)).not.toBeNull();
+  });
+
+  it("hookTokenIdOf reads the token id only from hook claims", () => {
+    const claims = toClaims({ id: "token-1", userId: "user-1", tenantId: "tenant-1", personalTenantId: null, scopes: [] });
+    expect(hookTokenIdOf(claims)).toBe("token-1");
+    expect(hookTokenIdOf({ ...claims, client_id: undefined })).toBeNull();
+    expect(hookTokenIdOf({ ...claims, client_id: "claude-code" })).toBeNull();
   });
 
   it("a stranger cannot revoke another user's token", async () => {

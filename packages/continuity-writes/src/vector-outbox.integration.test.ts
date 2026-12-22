@@ -5,10 +5,10 @@ import type { AddressInfo } from "node:net";
 import { fileURLToPath } from "node:url";
 import { beforeAll, describe, expect, it } from "vitest";
 import { prisma } from "@one-brain/db";
-import { deterministicEmbedding } from "@one-brain/embeddings";
+import { deterministicEmbedding, toVectorLiteral } from "@one-brain/embeddings";
 import { commit, prepare, writeDecisionForPrincipal, writeTaskForPrincipal,
-  drainVectorOutbox, resolveConnectionPrincipal, withContinuityClock,
-  prepareTransfer, commitTransfer } from "./index.js";
+  drainVectorOutbox, queueReembedAll, requeueDeadVectorJobs, resolveConnectionPrincipal, withContinuityClock,
+  prepareTransfer, commitTransfer, upsertFactForPrincipal } from "./index.js";
 import { retireConnectorDocumentClaims } from "./index.js";
 
 beforeAll(() => {
@@ -38,6 +38,31 @@ async function fixture(run: (tenantId: string, userId: string) => Promise<void>)
     await prisma.tenant.delete({ where: { id: tenantId } });
     await prisma.user.delete({ where: { id: userId } });
   }
+}
+
+async function holdFactRow(tenantId: string, id: string) {
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  let ready!: (pid: number) => void;
+  const pidReady = new Promise<number>((resolve) => { ready = resolve; });
+  const done = prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM facts WHERE tenant_id = ${tenantId} AND id = ${id} FOR UPDATE`;
+    const [row] = await tx.$queryRaw<Array<{ pid: number }>>`SELECT pg_backend_pid() AS pid`;
+    ready(row!.pid);
+    await released;
+  }, { timeout: 30_000 });
+  const pid = await Promise.race([pidReady, done.then(() => { throw new Error("The lock holder ended early"); })]);
+  return { pid, release, done };
+}
+
+async function waitForBlockedBy(pid: number): Promise<number> {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    const [waiter] = await prisma.$queryRaw<Array<{ pid: number }>>`
+      SELECT pid FROM pg_stat_activity WHERE ${pid}::int = ANY(pg_blocking_pids(pid))`;
+    if (waiter) return waiter.pid;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  throw new Error("Nothing waited on the held lock");
 }
 
 describe("revision-keyed vector outbox", () => {
@@ -582,5 +607,125 @@ describe("revision-keyed vector outbox", () => {
     expect(await prisma.continuityOutbox.findUniqueOrThrow({ where: { tenantId_queueName_jobKey: {
       tenantId, queueName: "vector-index", jobKey: `fact:${failingId}:1` } } }))
       .toMatchObject({ status: "dead", attempts: 5 });
+  }));
+
+  it("queues a second job for a record whose first job is already sent", async () => fixture(async (tenantId, userId) => {
+    const principal = { kind: "user" as const, userId };
+    const scope = { scopeType: "org" as const, scopeId: tenantId };
+    await commit(await prepare({ kind: "fact.create", operationKey: randomUUID(), principal,
+      fact: { id: `fact-${randomUUID()}`, tenantId, key: "reembed.sent", valueJson: { value: "x" }, scope } }));
+    await drainVectorOutbox({ tenantId });
+    expect(await queueReembedAll({ tenantId, generation: 1 })).toEqual({ queued: 1 });
+    expect(await prisma.continuityOutbox.count({ where: { tenantId, queueName: "vector-index" } })).toBe(2);
+  }));
+
+  it("replaces the stored vector on a re-embed", async () => fixture(async (tenantId, userId) => {
+    const id = `fact-${randomUUID()}`;
+    await commit(await prepare({ kind: "fact.create", operationKey: randomUUID(),
+      principal: { kind: "user", userId },
+      fact: { id, tenantId, key: "reembed.replace", valueJson: { value: "x" },
+        scope: { scopeType: "org", scopeId: tenantId } } }));
+    await drainVectorOutbox({ tenantId });
+    const original = await prisma.vectorRecord.findFirstOrThrow({ where: { tenantId, sourceId: id } });
+    const zeros = toVectorLiteral(new Array<number>(deterministicEmbedding("x").length).fill(0));
+    await prisma.$executeRaw`UPDATE vector_records SET embedding = ${zeros}::vector
+      WHERE tenant_id = ${tenantId} AND source_id = ${id}`;
+    await queueReembedAll({ tenantId, generation: 1 });
+    await drainVectorOutbox({ tenantId });
+    const [row] = await prisma.$queryRaw<Array<{ embedding: string }>>`
+      SELECT embedding::text AS embedding FROM vector_records
+      WHERE tenant_id = ${tenantId} AND source_id = ${id}`;
+    expect(row?.embedding).toBe(toVectorLiteral(deterministicEmbedding(original.chunkText)));
+  }));
+
+  it("queues nothing the second time for the same generation, and again for a new one", async () => fixture(async (tenantId, userId) => {
+    await writeTaskForPrincipal({ id: `task-${randomUUID()}`, tenantId, title: "Reembed", status: "open",
+      scope: { scopeType: "org", scopeId: tenantId } }, { kind: "user", userId });
+    const counts = [
+      (await queueReembedAll({ tenantId, generation: 1 })).queued,
+      (await queueReembedAll({ tenantId, generation: 1 })).queued,
+      (await queueReembedAll({ tenantId, generation: 2 })).queued
+    ];
+    expect(counts).toEqual([1, 0, 1]);
+  }));
+
+  it("puts dead vector jobs back to pending for one workspace only", async () => fixture(async (tenantId, userId) => fixture(async (otherTenantId, otherUserId) => {
+    const jobs = [];
+    for (const [id, owner, principal] of [[tenantId, tenantId, userId], [otherTenantId, otherTenantId, otherUserId]] as const) {
+      await writeTaskForPrincipal({ id: `task-${randomUUID()}`, tenantId: owner, title: "Dead", status: "open",
+        scope: { scopeType: "org", scopeId: id } }, { kind: "user", userId: principal });
+      await prisma.continuityOutbox.updateMany({ where: { tenantId: owner, queueName: "vector-index" },
+        data: { status: "dead", attempts: 5 } });
+      jobs.push(await prisma.continuityOutbox.findFirstOrThrow({ where: { tenantId: owner, queueName: "vector-index" } }));
+    }
+    expect(await requeueDeadVectorJobs(tenantId)).toBe(1);
+    expect(await prisma.continuityOutbox.findUniqueOrThrow({ where: { id: jobs[0]!.id } }))
+      .toMatchObject({ status: "pending", attempts: 0 });
+    expect(await prisma.continuityOutbox.findUniqueOrThrow({ where: { id: jobs[1]!.id } }))
+      .toMatchObject({ status: "dead", attempts: 5 });
+    await drainVectorOutbox({ tenantId });
+    expect(await prisma.vectorRecord.count({ where: { tenantId } })).toBe(1);
+  })));
+
+  it("does not flag possible duplicates during a re-embed", async () => fixture(async (tenantId, userId) => {
+    const principal = { kind: "user" as const, userId };
+    const scope = { scopeType: "org" as const, scopeId: tenantId };
+    const valueJson = { value: "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu" };
+    for (const key of ["reembed.alpha", "reembed.beta"]) {
+      await commit(await prepare({ kind: "fact.upsert", operationKey: randomUUID(), principal,
+        fact: { id: `fact-${randomUUID()}`, tenantId, key, valueJson, scope } }));
+      await drainVectorOutbox({ tenantId });
+    }
+    const where = { tenantId, eventType: "knowledge.fact_possible_duplicate_detected" };
+    const before = await prisma.eventLog.count({ where });
+    expect(before).toBe(1);
+    await prisma.$executeRaw`DELETE FROM fact_possible_duplicates WHERE tenant_id = ${tenantId}`;
+    await queueReembedAll({ tenantId, generation: 1 });
+    await drainVectorOutbox({ tenantId });
+    expect(await prisma.eventLog.count({ where })).toBe(before);
+    expect(await prisma.$queryRaw`SELECT 1 FROM fact_possible_duplicates WHERE tenant_id = ${tenantId}`)
+      .toHaveLength(0);
+  }));
+
+  it("skips archived records on a re-embed", async () => fixture(async (tenantId, userId) => {
+    const principal = { kind: "user" as const, userId };
+    const scope = { scopeType: "org" as const, scopeId: tenantId };
+    const factId = `fact-${randomUUID()}`;
+    await commit(await prepare({ kind: "fact.create", operationKey: randomUUID(), principal,
+      fact: { id: factId, tenantId, key: "reembed.archived", valueJson: { value: "old" }, scope } }));
+    await commit(await prepare({ kind: "fact.archive", operationKey: randomUUID(), principal,
+      tenantId, factId, expectedRevision: 1 }));
+    await writeTaskForPrincipal({ id: `task-${randomUUID()}`, tenantId, title: "Gone", status: "archived",
+      scope }, principal);
+    await writeDecisionForPrincipal({ id: `decision-${randomUUID()}`, tenantId, title: "Gone",
+      status: "archived", scope }, principal);
+    expect(await queueReembedAll({ tenantId, generation: 1 })).toEqual({ queued: 0 });
+  }));
+
+  it("a standalone fact write survives a deadlock with a vector job", async () => fixture(async (tenantId, userId) => {
+    const principal = { kind: "user" as const, userId };
+    const scope = { scopeType: "org" as const, scopeId: tenantId };
+    const firstId = `fact-a-${randomUUID()}`;
+    const secondId = `fact-b-${randomUUID()}`;
+    const valueJson = { value: "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu" };
+    await commit(await prepare({ kind: "fact.upsert", operationKey: randomUUID(), principal,
+      fact: { id: firstId, tenantId, key: "deadlock.alpha", valueJson, scope } }));
+    await drainVectorOutbox({ tenantId });
+    await commit(await prepare({ kind: "fact.upsert", operationKey: randomUUID(), principal,
+      fact: { id: secondId, tenantId, key: "deadlock.beta", valueJson, scope } }));
+    const holder = await holdFactRow(tenantId, secondId);
+    const drain = drainVectorOutbox({ tenantId, maxJobs: 1 });
+    const jobPid = await waitForBlockedBy(holder.pid);
+    const write = upsertFactForPrincipal({ id: firstId, tenantId, key: "deadlock.alpha", valueJson, scope,
+      linkedFactId: secondId, linkKind: "extends", expectedRevision: 1 }, principal);
+    await waitForBlockedBy(jobPid);
+    holder.release();
+    await holder.done;
+    const [written, drained] = await Promise.allSettled([write, drain]);
+    expect(drained).toEqual({ status: "fulfilled", value: { processed: 1, failed: 0 } });
+    expect(written).toEqual({ status: "fulfilled",
+      value: { id: firstId, revision: 2, changed: true, alreadyApplied: false } });
+    expect((await prisma.fact.findUniqueOrThrow({ where: { tenantId_id: { tenantId, id: firstId } } }))
+      .linkedFactId).toBe(secondId);
   }));
 });

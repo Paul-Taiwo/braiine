@@ -6,7 +6,10 @@
   "main": "src/index.ts",
   "types": "src/index.ts",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./stdio": "./src/stdio.ts",
+    "./http": "./src/http.ts",
+    "./hook-auth": "./src/hook-auth/issue.ts"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",

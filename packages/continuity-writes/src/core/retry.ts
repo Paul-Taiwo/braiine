@@ -1,9 +1,14 @@
 import { Prisma } from "@prisma/client";
 import { ContinuityWriteError } from "./errors.js";
 
+function errorCode(error: unknown): unknown {
+  if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2010") return error.meta?.code;
+  return (error as { code?: unknown } | null)?.code;
+}
+
 export function retryable(error: unknown): boolean {
   if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2034") return true;
-  const code = (error as { code?: unknown } | null)?.code;
+  const code = errorCode(error);
   return code === "40P01" || code === "40001" || code === "P2034";
 }
 

@@ -16,6 +16,7 @@
 # Optional:
 #   EMBEDDING_PROVIDER, OPENAI_API_KEY, OPENAI_EMBEDDING_MODEL — see
 #   .env.example.
+#   OPENAI_CAPTURE_MODEL — model for extraction from agent sessions.
 
 [build]
 builder = "DOCKERFILE"

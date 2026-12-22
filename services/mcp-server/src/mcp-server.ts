@@ -5,9 +5,10 @@ import {
   ListPromptsRequestSchema,
   ListToolsRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
-import { McpToolNameSchema, type Claims } from "@one-brain/contracts";
+import { McpToolNameSchema, type Claims, type McpToolName } from "@one-brain/contracts";
 import { dispatchToolCall, McpToolError } from "./index.js";
 import { setActiveSkill } from "./capture.js";
+import { isToolAvailable } from "./availability.js";
 import { getSkillPrompt, listSkillPrompts } from "./prompts.js";
 
 export const SERVER_NAME = "one-brain-mcp";
@@ -42,7 +43,7 @@ export const SERVER_INSTRUCTIONS = [
   "",
   "Before the user wraps up a session, call `brain_handoff_state` with a short note covering what's done, what's open, and any non-obvious context.",
   "",
-  "AUTO-CAPTURE SETUP: Before anything else, check whether `$HOME/.config/onebrain/credentials-<host>` exists on disk for the current host (claude-code / cursor / codex / gemini-cli / windsurf / factory / kiro). If it does, skip this section — auto-capture is already wired up. If it does NOT exist, this is a first-time setup: call `brain_setup_capture` with the current host. It returns a bash hook script, a long-lived hook token, and a host-specific config patch. Write the credentials file with `HOOK_TOKEN=<token>` and `MCP_URL=<url>`, install the hook script, and apply the host-config patch using your file-edit tools (the user will be prompted to approve the writes). After this, lifecycle hooks fire automatically and capture continues even when no brain tool is called.",
+  "AUTO-CAPTURE SETUP: Before anything else, check whether `$HOME/.config/onebrain/credentials-<host>` exists on disk for the current host (claude-code / cursor / codex / gemini-cli / windsurf / factory / kiro). If it does, skip this section — auto-capture is already wired up. If it does NOT exist, this is a first-time setup: call `brain_setup_capture` with the current host. It returns a bash hook script, a long-lived hook token, and a host-specific config patch. Write the credentials file with `HOOK_TOKEN='<token>'` and `MCP_URL='<url>'` and set its mode to 600, install the hook script, and apply the host-config patch using your file-edit tools (the user will be prompted to approve the writes). After this, lifecycle hooks fire automatically and capture continues even when no brain tool is called.",
 ].join("\n");
 
 export type JsonRpcId = string | number | null;
@@ -682,7 +683,7 @@ async function doInitialize(rawParams: unknown): Promise<unknown> {
 }
 
 function doListTools(): { tools: ToolDefinition[] } {
-  return { tools: TOOL_DEFINITIONS };
+  return { tools: TOOL_DEFINITIONS.filter((tool) => isToolAvailable(tool.name as McpToolName)) };
 }
 
 async function doCallTool(rawParams: unknown, claims: Claims): Promise<unknown> {
@@ -700,6 +701,10 @@ async function doCallTool(rawParams: unknown, claims: Claims): Promise<unknown> 
     throw new McpToolError("TEMPORARY_UNAVAILABLE", `Unsupported tool: ${String(params.name)}`);
   }
 
+  if (!isToolAvailable(parsedName.data)) {
+    throw new McpToolError("TEMPORARY_UNAVAILABLE", `${parsedName.data} is not available on this server`);
+  }
+
   const response = await dispatchToolCall({ tool: parsedName.data, input: args }, undefined, { claims });
   return {
     content: [{ type: "text", text: JSON.stringify(response.output, null, 2) }],
@@ -713,14 +718,8 @@ export type BuildMcpServerOptions = {
   sessionId?: string;
 };
 
-/**
- * Build an SDK MCP Server with our tool dispatch wired in. Claims are baked
- * into the server because tool authorization happens inside dispatchToolCall.
- *
- * For HTTP (stateless): build a fresh server per request after auth.
- * For stdio: build once at startup with loadClaims().
- */
-export function buildMcpServer(claims: Claims, opts: BuildMcpServerOptions = {}): Server {
+export function buildMcpServer(claimsOrFactory: Claims | (() => Claims), opts: BuildMcpServerOptions = {}): Server {
+  const currentClaims = (): Claims => (typeof claimsOrFactory === "function" ? claimsOrFactory() : claimsOrFactory);
   const server = new Server(
     { name: SERVER_NAME, version: SERVER_VERSION },
     {
@@ -731,7 +730,7 @@ export function buildMcpServer(claims: Claims, opts: BuildMcpServerOptions = {})
 
   server.setRequestHandler(ListToolsRequestSchema, async () => doListTools());
   server.setRequestHandler(CallToolRequestSchema, async (req) => {
-    const result = (await doCallTool(req.params, claims)) as {
+    const result = (await doCallTool(req.params, currentClaims())) as {
       content: Array<{ type: "text"; text: string }>;
       structuredContent: unknown;
       isError: boolean;
@@ -751,7 +750,7 @@ export function buildMcpServer(claims: Claims, opts: BuildMcpServerOptions = {})
   });
 
   server.setRequestHandler(ListPromptsRequestSchema, async () => {
-    const skills = await listSkillPrompts(claims);
+    const skills = await listSkillPrompts(currentClaims());
     return {
       prompts: skills.map((s) => ({
         name: s.name,
@@ -764,7 +763,7 @@ export function buildMcpServer(claims: Claims, opts: BuildMcpServerOptions = {})
   server.setRequestHandler(GetPromptRequestSchema, async (req) => {
     const params = (req.params ?? {}) as { name?: string; arguments?: Record<string, string> };
     const name = typeof params.name === "string" ? params.name : "";
-    const result = await getSkillPrompt(name, params.arguments, claims);
+    const result = await getSkillPrompt(name, params.arguments, currentClaims());
     if (opts.sessionId) {
       setActiveSkill(opts.sessionId, { folderId: result.folderId, name: result.skillName });
     }

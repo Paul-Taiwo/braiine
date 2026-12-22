@@ -16,3 +16,6 @@ scripts/node_modules/
 
 # Stray npm lockfile (this repo uses pnpm)
 package-lock.json
+packages/one-brain/prisma/
+!packages/one-brain/runtime/prisma/package-lock.json
+!packages/one-brain/runtime/embed/package-lock.json
