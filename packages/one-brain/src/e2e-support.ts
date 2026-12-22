@@ -37,10 +37,10 @@ export type Home = { root: string; home: string; env: NodeJS.ProcessEnv };
 
 export function makeHome(extraEnv: NodeJS.ProcessEnv = {}): Home {
   const root = mkdtempSync(join(tmpdir(), "ob-e2e-"));
-  const home = join(root, ".one-brain");
+  const home = join(root, ".braiine");
   const userHome = join(root, "user");
   mkdirSync(userHome, { recursive: true });
-  return { root, home, env: { PATH: process.env.PATH, HOME: userHome, ONE_BRAIN_HOME: home, ...extraEnv } };
+  return { root, home, env: { PATH: process.env.PATH, HOME: userHome, BRAIINE_HOME: home, ...extraEnv } };
 }
 
 export function socketOf(home: Home): string {

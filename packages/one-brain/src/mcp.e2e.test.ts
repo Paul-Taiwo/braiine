@@ -173,7 +173,7 @@ describe.skipIf(process.env.ONE_BRAIN_E2E !== "1")("the mcp command", () => {
     const config = await plainConfig();
     writeSavedConfig(home, config);
     const child = spawn(process.execPath, [cli, "serve"], {
-      env: { PATH: process.env.PATH, HOME: home.env.HOME, ONE_BRAIN_HOME: home.home },
+      env: { PATH: process.env.PATH, HOME: home.env.HOME, BRAIINE_HOME: home.home },
       stdio: "ignore",
     });
     spawned.push(child);

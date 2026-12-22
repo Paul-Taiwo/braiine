@@ -58,8 +58,8 @@ export function buildEnv(config: LocalConfig, base: NodeJS.ProcessEnv, forAgent 
   env.ONE_BRAIN_PRISMA_RUNTIME = paths.prismaRuntime();
   env.EMBEDDING_PROVIDER = EMBEDDING_PROVIDERS[config.search.mode];
   if (config.search.mode === "local") {
-    env.ONE_BRAIN_EMBED_RUNTIME = paths.embedRuntime();
-    env.ONE_BRAIN_EMBED_MODELS = paths.models();
+    env.BRAIINE_EMBED_RUNTIME = paths.embedRuntime();
+    env.BRAIINE_EMBED_MODELS = paths.models();
     if (forAgent) env.LOCAL_EMBEDDING_SOCKET = paths.serverSocket();
   }
   if ((config.search.mode === "openai" || config.extraction) && config.openaiApiKey) {

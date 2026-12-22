@@ -47,7 +47,7 @@ export async function handleSetupCapture(
 ): Promise<SetupCaptureOutput> {
   const safe = SetupCaptureInputSchema.parse(input);
 
-  const label = safe.deviceLabel?.trim() || `OneBrain hook (${HOST_LABELS[safe.host]})`;
+  const label = safe.deviceLabel?.trim() || `Braiine hook (${HOST_LABELS[safe.host]})`;
   const issued = await issueOrRotateHookToken({
     userId: claims.sub,
     tenantId: claims.tenant_id,

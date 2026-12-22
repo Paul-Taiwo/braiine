@@ -8,18 +8,18 @@ import { ensureHome, paths } from "./home.js";
 const PNPM_PATH = "at load (/app/node_modules/.pnpm/zod@3.23.8/node_modules/zod/index.js:10:5)";
 
 describe("the error log", () => {
-  const savedHome = process.env.ONE_BRAIN_HOME;
+  const savedHome = process.env.BRAIINE_HOME;
   let root = "";
 
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), "one-brain-log-"));
-    process.env.ONE_BRAIN_HOME = join(root, ".one-brain");
+    process.env.BRAIINE_HOME = join(root, ".braiine");
   });
 
   afterEach(() => {
     vi.restoreAllMocks();
-    if (savedHome === undefined) delete process.env.ONE_BRAIN_HOME;
-    else process.env.ONE_BRAIN_HOME = savedHome;
+    if (savedHome === undefined) delete process.env.BRAIINE_HOME;
+    else process.env.BRAIINE_HOME = savedHome;
     rmSync(root, { recursive: true, force: true });
   });
 

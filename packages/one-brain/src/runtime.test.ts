@@ -6,17 +6,17 @@ import { ensureHome, paths } from "./home.js";
 import { runPrisma } from "./runtime.js";
 
 describe("runPrisma", () => {
-  const savedHome = process.env.ONE_BRAIN_HOME;
+  const savedHome = process.env.BRAIINE_HOME;
   let root = "";
 
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), "ob-runtime-"));
-    process.env.ONE_BRAIN_HOME = join(root, ".one-brain");
+    process.env.BRAIINE_HOME = join(root, ".braiine");
   });
 
   afterEach(() => {
-    if (savedHome === undefined) delete process.env.ONE_BRAIN_HOME;
-    else process.env.ONE_BRAIN_HOME = savedHome;
+    if (savedHome === undefined) delete process.env.BRAIINE_HOME;
+    else process.env.BRAIINE_HOME = savedHome;
     rmSync(root, { recursive: true, force: true });
   });
 

@@ -1,6 +1,6 @@
-# Contributing to One Brain
+# Contributing to Braiine
 
-Thank you for your interest in contributing to One Brain!
+Thank you for your interest in contributing to Braiine!
 
 ## Development Setup
 
@@ -130,7 +130,7 @@ one_brain/
 ## Reporting Issues
 
 When reporting bugs, please include:
-- One Brain version
+- Braiine version
 - Node.js version
 - Operating system
 - Steps to reproduce

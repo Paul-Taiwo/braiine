@@ -45,9 +45,9 @@ describe.skipIf(process.env.ONE_BRAIN_E2E !== "1")("a first run that fails half-
   beforeAll(() => {
     savedEnv = { ...process.env };
     tmp = mkdtempSync(join(tmpdir(), "ob-db-e2e-"));
-    process.env.ONE_BRAIN_HOME = join(tmp, ".one-brain");
+    process.env.BRAIINE_HOME = join(tmp, ".braiine");
     delete process.env.PG0_HOME;
-    mkdirSync(process.env.ONE_BRAIN_HOME, { recursive: true, mode: PRIVATE_DIR_MODE });
+    mkdirSync(process.env.BRAIINE_HOME, { recursive: true, mode: PRIVATE_DIR_MODE });
   });
 
   afterAll(async () => {
@@ -81,9 +81,9 @@ describe.skipIf(process.env.ONE_BRAIN_E2E !== "1")("database and identity", () =
   beforeAll(() => {
     savedEnv = { ...process.env };
     tmp = mkdtempSync(join(tmpdir(), "ob-db-e2e-"));
-    process.env.ONE_BRAIN_HOME = join(tmp, ".one-brain");
+    process.env.BRAIINE_HOME = join(tmp, ".braiine");
     delete process.env.PG0_HOME;
-    mkdirSync(process.env.ONE_BRAIN_HOME, { recursive: true, mode: PRIVATE_DIR_MODE });
+    mkdirSync(process.env.BRAIINE_HOME, { recursive: true, mode: PRIVATE_DIR_MODE });
   });
 
   afterAll(async () => {

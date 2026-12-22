@@ -19,7 +19,7 @@ function say(lines: string[], stream: NodeJS.WriteStream = process.stdout): void
 }
 
 function oldNodeMessage(nodeVersion: string): string {
-  return `One Brain needs Node ${MINIMUM_NODE_MAJOR} or newer, and this computer has Node ${nodeVersion}. Get Node ${MINIMUM_NODE_MAJOR} from https://nodejs.org and run this again.`;
+  return `Braiine needs Node ${MINIMUM_NODE_MAJOR} or newer, and this computer has Node ${nodeVersion}. Get Node ${MINIMUM_NODE_MAJOR} from https://nodejs.org and run this again.`;
 }
 
 async function sayIfFirstRun(): Promise<void> {

@@ -59,7 +59,7 @@ const START_LIMIT_MS = 15_000;
 const BIND_NAME = /^\d+\.s$/;
 const OPEN_MODES = [0o750, 0o705, 0o770, 0o777];
 const PRIVATE_FIX = "chmod 700";
-const OWN_FOLDER_FIX = "ONE_BRAIN_HOME";
+const OWN_FOLDER_FIX = "BRAIINE_HOME";
 const STOP_LIMIT_MS = 5000;
 const OPEN_PARENT_MODE = 0o777;
 const STICKY_OPEN_PARENT_MODE = 0o1777;
@@ -267,7 +267,7 @@ beforeEach(() => {
   saved = { ...process.env };
   savedArgv = [...process.argv];
   tmp = mkdtempSync(join(tmpdir(), "ob-ls-"));
-  process.env.ONE_BRAIN_HOME = join(tmp, ".one-brain");
+  process.env.BRAIINE_HOME = join(tmp, ".braiine");
   process.env.HOME = tmp;
   process.env.EMBEDDING_PROVIDER = "deterministic";
   delete process.env.JWT_SECRET;
@@ -316,7 +316,7 @@ describe("the local server", () => {
   it("refuses to listen in a home folder that other users can open", async () => {
     for (const mode of OPEN_MODES) {
       const home = privateFolder(`open-${mode.toString(8)}`, mode);
-      process.env.ONE_BRAIN_HOME = home;
+      process.env.BRAIINE_HOME = home;
       await expect(startLocalServer(randomUUID()), mode.toString(8)).rejects.toThrow(PRIVATE_FIX);
       expect(readdirSync(home)).toEqual([]);
     }
@@ -327,8 +327,8 @@ describe("the local server", () => {
     const home = homeDir();
     for (const mode of OPEN_MODES) {
       chmodSync(home, mode);
-      process.env.ONE_BRAIN_HOME = join(tmp, `link-${mode.toString(8)}`);
-      symlinkSync(home, process.env.ONE_BRAIN_HOME);
+      process.env.BRAIINE_HOME = join(tmp, `link-${mode.toString(8)}`);
+      symlinkSync(home, process.env.BRAIINE_HOME);
       await expect(serverRunning(), mode.toString(8)).rejects.toThrow(PRIVATE_FIX);
     }
   });
@@ -336,15 +336,15 @@ describe("the local server", () => {
   it("refuses a home folder that belongs to another account, on the server and the client", async () => {
     const me = userInfo();
     const home = privateFolder("theirs");
-    process.env.ONE_BRAIN_HOME = home;
+    process.env.BRAIINE_HOME = home;
     mockUserInfo.mockReturnValueOnce({ ...me, uid: me.uid + 1 });
     const refusal = startLocalServer(randomUUID());
     await expect(refusal).rejects.toThrow(OWN_FOLDER_FIX);
     await expect(refusal).rejects.not.toThrow(PRIVATE_FIX);
     expect(readdirSync(home)).toEqual([]);
     servers.push(await listenAsServer(process.pid));
-    process.env.ONE_BRAIN_HOME = join(tmp, "link-theirs");
-    symlinkSync(home, process.env.ONE_BRAIN_HOME);
+    process.env.BRAIINE_HOME = join(tmp, "link-theirs");
+    symlinkSync(home, process.env.BRAIINE_HOME);
     mockUserInfo.mockReturnValueOnce({ ...me, uid: me.uid + 1 });
     await expect(serverRunning()).rejects.toThrow(OWN_FOLDER_FIX);
   });
@@ -353,14 +353,14 @@ describe("the local server", () => {
     const loose = join(tmp, "loose");
     mkdirSync(loose, { mode: 0o700 });
     chmodSync(loose, 0o755);
-    process.env.ONE_BRAIN_HOME = join(tmp, "link-loose");
-    symlinkSync(loose, process.env.ONE_BRAIN_HOME);
+    process.env.BRAIINE_HOME = join(tmp, "link-loose");
+    symlinkSync(loose, process.env.BRAIINE_HOME);
     await expect(startLocalServer(randomUUID())).rejects.toThrow(loose);
     expect(existsSync(join(loose, "server.sock"))).toBe(false);
     const target = join(tmp, "private");
     mkdirSync(target, { mode: 0o700 });
-    process.env.ONE_BRAIN_HOME = join(tmp, "link-private");
-    symlinkSync(target, process.env.ONE_BRAIN_HOME);
+    process.env.BRAIINE_HOME = join(tmp, "link-private");
+    symlinkSync(target, process.env.BRAIINE_HOME);
     await listen();
     expect(paths.serverSocket()).toBe(join(realpathSync(target), "server.sock"));
     expect(statSync(paths.serverSocket()).isSocket()).toBe(true);
@@ -371,7 +371,7 @@ describe("the local server", () => {
     const parent = join(tmp, "shared");
     mkdirSync(parent);
     chmodSync(parent, OPEN_PARENT_MODE);
-    process.env.ONE_BRAIN_HOME = join(parent, "home");
+    process.env.BRAIINE_HOME = join(parent, "home");
     expect(() => ensureHome()).toThrow(realpathSync(parent));
     await expect(startLocalServer(randomUUID())).rejects.toThrow(realpathSync(parent));
     await expect(serverRunning()).rejects.toThrow(realpathSync(parent));
@@ -384,7 +384,7 @@ describe("the local server", () => {
   it("accepts a home in the person's own home folder", async () => {
     const home = mkdtempSync(join(userInfo().homedir, ".ob-"));
     try {
-      process.env.ONE_BRAIN_HOME = home;
+      process.env.BRAIINE_HOME = home;
       chmodSync(home, 0o700);
       await listen();
       expect(await serverRunning()).toBe(true);
@@ -396,12 +396,12 @@ describe("the local server", () => {
 
   it("refuses a socket path over the limit before listening, and listens at the limit", async () => {
     const long = homeWithLongestPathOf(SOCKET_LIMIT_BYTES + 1);
-    process.env.ONE_BRAIN_HOME = long;
+    process.env.BRAIINE_HOME = long;
     expect(Buffer.byteLength(join(long, LONGEST_BIND_NAME))).toBe(SOCKET_LIMIT_BYTES + 1);
     expect(Buffer.byteLength(join(long, "server.sock"))).toBeLessThanOrEqual(SOCKET_LIMIT_BYTES);
-    await expect(startLocalServer(randomUUID())).rejects.toThrow("ONE_BRAIN_HOME");
+    await expect(startLocalServer(randomUUID())).rejects.toThrow("BRAIINE_HOME");
     expect(existsSync(long)).toBe(false);
-    process.env.ONE_BRAIN_HOME = homeWithLongestPathOf(SOCKET_LIMIT_BYTES);
+    process.env.BRAIINE_HOME = homeWithLongestPathOf(SOCKET_LIMIT_BYTES);
     ensureHome();
     await listen();
     expect(await serverRunning()).toBe(true);

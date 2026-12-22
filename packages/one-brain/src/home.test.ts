@@ -118,13 +118,13 @@ beforeEach(async () => {
   mockMkdir.mockImplementation(realFs.mkdirSync);
   mockRealpath.mockImplementation(realFs.realpathSync);
   root = mkdtempSync(join(tmpdir(), "one-brain-home-"));
-  previousHome = process.env.ONE_BRAIN_HOME;
-  process.env.ONE_BRAIN_HOME = join(root, "home");
+  previousHome = process.env.BRAIINE_HOME;
+  process.env.BRAIINE_HOME = join(root, "home");
 });
 
 afterEach(() => {
-  if (previousHome === undefined) delete process.env.ONE_BRAIN_HOME;
-  else process.env.ONE_BRAIN_HOME = previousHome;
+  if (previousHome === undefined) delete process.env.BRAIINE_HOME;
+  else process.env.BRAIINE_HOME = previousHome;
   mockRename.mockReset();
   mockMkdir.mockReset();
   mockRealpath.mockReset();
@@ -132,7 +132,7 @@ afterEach(() => {
 });
 
 describe("home folder", () => {
-  it("uses ONE_BRAIN_HOME when set", () => {
+  it("uses BRAIINE_HOME when set", () => {
     expect(homeDir()).toBe(join(realpathSync(root), "home"));
     expect(paths.config()).toBe(join(realpathSync(root), "home", "config.json"));
   });
@@ -140,8 +140,8 @@ describe("home folder", () => {
   it("builds every path from the checked real home when the home is a symlink", () => {
     const target = join(root, "target");
     mkdirSync(target, { mode: PRIVATE_DIR_MODE });
-    process.env.ONE_BRAIN_HOME = join(root, "link");
-    symlinkSync(target, process.env.ONE_BRAIN_HOME);
+    process.env.BRAIINE_HOME = join(root, "link");
+    symlinkSync(target, process.env.BRAIINE_HOME);
     const real = realpathSync(target);
     writeFileSync(join(target, "7.s"), "");
     const { bindName, bindNames, ...plain } = paths;
@@ -155,8 +155,8 @@ describe("home folder", () => {
     mkdirSync(loose, { mode: PRIVATE_DIR_MODE });
     writeFileSync(join(loose, "config.json"), JSON.stringify(config));
     chmodSync(loose, LOOSE_MODE);
-    process.env.ONE_BRAIN_HOME = join(root, "link-loose");
-    symlinkSync(loose, process.env.ONE_BRAIN_HOME);
+    process.env.BRAIINE_HOME = join(root, "link-loose");
+    symlinkSync(loose, process.env.BRAIINE_HOME);
     expect(() => readConfig()).toThrow(HomeRefusedError);
   });
 
@@ -164,7 +164,7 @@ describe("home folder", () => {
     const parent = join(root, "shared");
     mkdirSync(parent);
     chmodSync(parent, OPEN_PARENT_MODE);
-    process.env.ONE_BRAIN_HOME = join(parent, "home");
+    process.env.BRAIINE_HOME = join(parent, "home");
     expect(() => ensureHome()).toThrow(HomeRefusedError);
     expect(() => writeConfig(config)).toThrow(HomeRefusedError);
     expect(readdirSync(parent)).toEqual([]);
@@ -172,7 +172,7 @@ describe("home folder", () => {
 
   it("refuses a home that is a symlink to a missing folder, and opens no file through it", () => {
     const link = danglingLink("planted");
-    process.env.ONE_BRAIN_HOME = link;
+    process.env.BRAIINE_HOME = link;
     mockRead.mockClear();
     expect(() => readConfig()).toThrow(HomeRefusedError);
     expect(() => readConfig()).toThrow(link);
@@ -203,16 +203,16 @@ describe("home folder", () => {
     expect(() => readConfig()).toThrow(HomeRefusedError);
   });
 
-  it("uses the default home, checked, when ONE_BRAIN_HOME is empty, and reads nothing from the current folder", async () => {
+  it("uses the default home, checked, when BRAIINE_HOME is empty, and reads nothing from the current folder", async () => {
     const savedUserHome = process.env.HOME;
     process.env.HOME = root;
-    process.env.ONE_BRAIN_HOME = "";
+    process.env.BRAIINE_HOME = "";
     vi.resetModules();
     try {
       const fresh = await import("./home.js");
       mockRead.mockClear();
       expect(fresh.readConfig()).toBeNull();
-      const home = join(realpathSync(root), ".one-brain");
+      const home = join(realpathSync(root), ".braiine");
       expect(fresh.homeDir()).toBe(home);
       expect(statSync(home).mode & PERMISSION_BITS).toBe(PRIVATE_DIR_MODE);
       expect(mockRead.mock.calls.map(([path]) => path)).toEqual([join(home, "config.json")]);
@@ -234,7 +234,7 @@ describe("home folder", () => {
       name: "a name the file system finds too long",
       code: "ENAMETOOLONG",
       arrange: () => {
-        process.env.ONE_BRAIN_HOME = join(root, "x".repeat(OVERLONG_NAME_BYTES));
+        process.env.BRAIINE_HOME = join(root, "x".repeat(OVERLONG_NAME_BYTES));
       },
     },
   ])("refuses with the system's reason, naming the folder, when the home cannot be made or checked: $name", ({ code, arrange }) => {
@@ -244,7 +244,7 @@ describe("home folder", () => {
     expect(refused.cause).toMatchObject({ code });
     expect(reason).not.toBe("");
     expect(refused.message).toContain(reason);
-    expect(refused.message).toContain(process.env.ONE_BRAIN_HOME);
+    expect(refused.message).toContain(process.env.BRAIINE_HOME);
   });
 
   it("carries on when another braiine command creates the home at the same moment", () => {
@@ -267,9 +267,9 @@ describe("home folder", () => {
   });
 
   it("creates a missing home two levels deep under a private folder, with both levels private", () => {
-    process.env.ONE_BRAIN_HOME = join(root, "new", "home");
+    process.env.BRAIINE_HOME = join(root, "new", "home");
     expect(readConfig()).toBeNull();
-    for (const level of [join(root, "new"), process.env.ONE_BRAIN_HOME]) expect(statSync(level).mode & PERMISSION_BITS).toBe(PRIVATE_DIR_MODE);
+    for (const level of [join(root, "new"), process.env.BRAIINE_HOME]) expect(statSync(level).mode & PERMISSION_BITS).toBe(PRIVATE_DIR_MODE);
   });
 
   it.each([
@@ -281,7 +281,7 @@ describe("home folder", () => {
   ])("refuses a home path that cannot lead to a folder, names the entry at fault and creates nothing: $name", ({ build }) => {
     const { home, named } = build();
     const before = readdirSync(root);
-    process.env.ONE_BRAIN_HOME = home;
+    process.env.BRAIINE_HOME = home;
     expect(() => readConfig()).toThrow(HomeRefusedError);
     expect(namesInRefusal()).toContain(named);
     expect(readdirSync(root)).toEqual(before);
@@ -290,7 +290,7 @@ describe("home folder", () => {
   it.skipIf(process.getuid?.() === 0)("refuses a home under a folder the person cannot open, and names that folder", () => {
     const closed = join(root, "closed");
     mkdirSync(closed, { mode: CLOSED_MODE });
-    process.env.ONE_BRAIN_HOME = join(closed, "home");
+    process.env.BRAIINE_HOME = join(closed, "home");
     try {
       expect(() => readConfig()).toThrow(HomeRefusedError);
       expect(namesInRefusal()).toContain(closed);
@@ -300,9 +300,9 @@ describe("home folder", () => {
   });
 
   it("creates a new home private to the person on first setup and carries on", () => {
-    process.env.ONE_BRAIN_HOME = join(root, "new", "home");
+    process.env.BRAIINE_HOME = join(root, "new", "home");
     writeConfig(config);
-    expect(statSync(process.env.ONE_BRAIN_HOME).mode & PERMISSION_BITS).toBe(PRIVATE_DIR_MODE);
+    expect(statSync(process.env.BRAIINE_HOME).mode & PERMISSION_BITS).toBe(PRIVATE_DIR_MODE);
     expect(readConfig()).toEqual(config);
   });
 
@@ -404,7 +404,7 @@ describe("config", () => {
   });
 
   it("works under a home folder whose name has a space", () => {
-    process.env.ONE_BRAIN_HOME = join(root, "John Smith");
+    process.env.BRAIINE_HOME = join(root, "John Smith");
     writeConfig(config);
     expect(readConfig()).toEqual(config);
   });

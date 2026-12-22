@@ -33,8 +33,8 @@ describe("status", () => {
 
   beforeEach(() => {
     tmp = mkdtempSync(join(tmpdir(), "ob-st-"));
-    savedHome = process.env.ONE_BRAIN_HOME;
-    process.env.ONE_BRAIN_HOME = join(tmp, ".one-brain");
+    savedHome = process.env.BRAIINE_HOME;
+    process.env.BRAIINE_HOME = join(tmp, ".braiine");
     writeConfig(config);
   });
 
@@ -44,8 +44,8 @@ describe("status", () => {
       await new Promise((resolve) => server?.close(resolve));
     }
     server = null;
-    if (savedHome === undefined) delete process.env.ONE_BRAIN_HOME;
-    else process.env.ONE_BRAIN_HOME = savedHome;
+    if (savedHome === undefined) delete process.env.BRAIINE_HOME;
+    else process.env.BRAIINE_HOME = savedHome;
     rmSync(tmp, { recursive: true, force: true });
   });
 

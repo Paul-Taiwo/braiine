@@ -59,7 +59,7 @@ export class HomeRefusedError extends Error {}
 let checkedHome: { given: string; real: string } | null = null;
 
 function givenHome(): string {
-  return process.env.ONE_BRAIN_HOME || join(homedir(), ".one-brain");
+  return process.env.BRAIINE_HOME || join(homedir(), ".braiine");
 }
 
 export function homeDir(): string {
@@ -72,7 +72,7 @@ export function homeDir(): string {
     return real;
   } catch (error) {
     if (error instanceof HomeRefusedError || !isSystemError(error)) throw error;
-    throw new HomeRefusedError(`One Brain cannot make or check its folder ${home}. The system says: ${error.message}`, { cause: error });
+    throw new HomeRefusedError(`Braiine cannot make or check its folder ${home}. The system says: ${error.message}`, { cause: error });
   }
 }
 
@@ -87,8 +87,8 @@ function checkedRealHome(home: string): string {
     if (!isNoFolder(error)) throw error;
     throw new HomeRefusedError(
       nearest === home
-        ? `The One Brain folder ${home} does not lead to a folder you can open, so set ONE_BRAIN_HOME to a folder of your own.`
-        : `One Brain cannot make its folder inside ${nearest}, so set ONE_BRAIN_HOME to a folder of your own.`,
+        ? `The Braiine folder ${home} does not lead to a folder you can open, so set BRAIINE_HOME to a folder of your own.`
+        : `Braiine cannot make its folder inside ${nearest}, so set BRAIINE_HOME to a folder of your own.`,
       { cause: error },
     );
   }
@@ -140,7 +140,7 @@ function othersCanChange(folder: string, me: number): boolean {
 function checkFolderAndParents(start: string, me: number): void {
   for (let folder = start; ; folder = dirname(folder)) {
     if (othersCanChange(folder, me)) {
-      throw new HomeRefusedError(`Other users can change the folder ${folder} that holds the One Brain folder, so set ONE_BRAIN_HOME to a folder outside it.`);
+      throw new HomeRefusedError(`Other users can change the folder ${folder} that holds the Braiine folder, so set BRAIINE_HOME to a folder outside it.`);
     }
     if (folder === dirname(folder)) return;
   }
@@ -149,17 +149,17 @@ function checkFolderAndParents(start: string, me: number): void {
 function checkSocketLength(home: string): void {
   const longest = Math.max(Buffer.byteLength(join(home, SOCKET_FILE)), Buffer.byteLength(join(home, `${MAX_PID}${BIND_SUFFIX}`)));
   if (longest > MAX_SOCKET_PATH_BYTES) {
-    throw new HomeRefusedError(`The socket paths in ${home} would be longer than ${MAX_SOCKET_PATH_BYTES} bytes, so set ONE_BRAIN_HOME to a shorter folder.`);
+    throw new HomeRefusedError(`The socket paths in ${home} would be longer than ${MAX_SOCKET_PATH_BYTES} bytes, so set BRAIINE_HOME to a shorter folder.`);
   }
 }
 
 function checkOwnPrivateFolder(home: string, me: number): void {
   const folder = lstatSync(home);
   if (!folder.isDirectory() || folder.uid !== me) {
-    throw new HomeRefusedError(`The One Brain folder ${home} is not a folder of yours, so choose one of your own with ONE_BRAIN_HOME.`);
+    throw new HomeRefusedError(`The Braiine folder ${home} is not a folder of yours, so choose one of your own with BRAIINE_HOME.`);
   }
   if ((folder.mode & GROUP_AND_OTHER_BITS) !== 0) {
-    throw new HomeRefusedError(`The One Brain folder ${home} must be private to you, so run: chmod 700 ${home}`);
+    throw new HomeRefusedError(`The Braiine folder ${home} must be private to you, so run: chmod 700 ${home}`);
   }
 }
 

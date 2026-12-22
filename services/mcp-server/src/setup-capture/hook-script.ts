@@ -38,7 +38,7 @@ SOCKET_WAIT_SECONDS=8
   case "$CODE" in
     204) ;;
     401) mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null
-       printf '[onebrain-hook %s] token rejected. Ask your agent to set up OneBrain capture again.\\n' "$(date '+%H:%M:%S')" >> "$LOG_FILE" 2>/dev/null ;;
+       printf '[onebrain-hook %s] token rejected. Ask your agent to set up Braiine capture again.\\n' "$(date '+%H:%M:%S')" >> "$LOG_FILE" 2>/dev/null ;;
     *) mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null
        printf '[onebrain-hook %s] post failed: code=%s\\n' "$(date '+%H:%M:%S')" "$CODE" >> "$LOG_FILE" 2>/dev/null ;;
   esac
