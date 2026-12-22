@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { PrismaClient } from "@prisma/client";
 import type { DecisionWrite, FactWrite, TaskWrite } from "@one-brain/contracts";
 import { prisma } from "@one-brain/db";
 import { embedText, toVectorLiteral } from "@one-brain/embeddings";
@@ -7,6 +8,8 @@ import { commit, prepare } from "./facts.js";
 import { commitRecord, prepareRecord } from "./records.js";
 import { stableStringify } from "./core/hash.js";
 import { upsertVector } from "./core/vectors.js";
+
+const lockClient = new PrismaClient({ datasources: { db: { url: process.env.DATABASE_URL } } });
 
 type FixtureOptions = {
   actorId?: string;
@@ -126,4 +129,29 @@ export async function upsertIngestedConvention(input: {
   const prepared = await prepareProjectedConvention({ ...input,
     operationKey: randomUUID(), principal: { kind: "user", userId: input.actorId } });
   await prisma.$transaction((tx) => commitProjectedConvention(prepared, tx));
+}
+
+export async function holdFactRow(tenantId: string, id: string) {
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  let ready!: (pid: number) => void;
+  const pidReady = new Promise<number>((resolve) => { ready = resolve; });
+  const done = lockClient.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM facts WHERE tenant_id = ${tenantId} AND id = ${id} FOR UPDATE`;
+    const [row] = await tx.$queryRaw<Array<{ pid: number }>>`SELECT pg_backend_pid() AS pid`;
+    ready(row!.pid);
+    await released;
+  }, { timeout: 30_000 });
+  const pid = await Promise.race([pidReady, done.then(() => { throw new Error("The lock holder ended early"); })]);
+  return { pid, release, done };
+}
+
+export async function waitForBlockedBy(pid: number): Promise<number> {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    const [waiter] = await lockClient.$queryRaw<Array<{ pid: number }>>`
+      SELECT pid FROM pg_stat_activity WHERE ${pid}::int = ANY(pg_blocking_pids(pid))`;
+    if (waiter) return waiter.pid;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  throw new Error("Nothing waited on the held lock");
 }

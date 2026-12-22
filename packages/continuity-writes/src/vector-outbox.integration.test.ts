@@ -10,6 +10,7 @@ import { commit, prepare, writeDecisionForPrincipal, writeTaskForPrincipal,
   drainVectorOutbox, queueReembedAll, requeueDeadVectorJobs, resolveConnectionPrincipal, withContinuityClock,
   prepareTransfer, commitTransfer, upsertFactForPrincipal } from "./index.js";
 import { retireConnectorDocumentClaims } from "./index.js";
+import { holdFactRow, waitForBlockedBy } from "./test-fixtures.js";
 
 beforeAll(() => {
   const rootDir = fileURLToPath(new URL("../../../", import.meta.url));
@@ -38,31 +39,6 @@ async function fixture(run: (tenantId: string, userId: string) => Promise<void>)
     await prisma.tenant.delete({ where: { id: tenantId } });
     await prisma.user.delete({ where: { id: userId } });
   }
-}
-
-async function holdFactRow(tenantId: string, id: string) {
-  let release!: () => void;
-  const released = new Promise<void>((resolve) => { release = resolve; });
-  let ready!: (pid: number) => void;
-  const pidReady = new Promise<number>((resolve) => { ready = resolve; });
-  const done = prisma.$transaction(async (tx) => {
-    await tx.$queryRaw`SELECT id FROM facts WHERE tenant_id = ${tenantId} AND id = ${id} FOR UPDATE`;
-    const [row] = await tx.$queryRaw<Array<{ pid: number }>>`SELECT pg_backend_pid() AS pid`;
-    ready(row!.pid);
-    await released;
-  }, { timeout: 30_000 });
-  const pid = await Promise.race([pidReady, done.then(() => { throw new Error("The lock holder ended early"); })]);
-  return { pid, release, done };
-}
-
-async function waitForBlockedBy(pid: number): Promise<number> {
-  for (let attempt = 0; attempt < 200; attempt += 1) {
-    const [waiter] = await prisma.$queryRaw<Array<{ pid: number }>>`
-      SELECT pid FROM pg_stat_activity WHERE ${pid}::int = ANY(pg_blocking_pids(pid))`;
-    if (waiter) return waiter.pid;
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  throw new Error("Nothing waited on the held lock");
 }
 
 describe("revision-keyed vector outbox", () => {

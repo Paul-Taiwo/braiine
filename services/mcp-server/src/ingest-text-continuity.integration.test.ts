@@ -7,6 +7,7 @@ import { prisma } from "@one-brain/ingest-service";
 import { commit, commitConventionLifecycle, commitRecordDelete, commitRecordLifecycle,
   commitTransfer, drainVectorOutbox, prepare, prepareConventionLifecycle, prepareRecordDelete,
   prepareRecordLifecycle, prepareTransfer, writeDecisionForPrincipal } from "@one-brain/continuity-writes";
+import { holdFactRow, waitForBlockedBy } from "@one-brain/continuity-writes/test-fixtures";
 import { buildWriteHandlers } from "./handlers-write.js";
 import { dispatchToolCall, type ToolRegistry } from "./index.js";
 
@@ -14,31 +15,6 @@ beforeAll(() => {
   const rootDir = fileURLToPath(new URL("../../../", import.meta.url));
   execSync("bash scripts/migrate_up.sh", { cwd: rootDir, stdio: "inherit", env: { ...process.env } });
 }, 30_000);
-
-async function holdFactRow(tenantId: string, id: string) {
-  let release!: () => void;
-  const released = new Promise<void>((resolve) => { release = resolve; });
-  let ready!: (pid: number) => void;
-  const pidReady = new Promise<number>((resolve) => { ready = resolve; });
-  const done = prisma.$transaction(async (tx) => {
-    await tx.$queryRaw`SELECT id FROM facts WHERE tenant_id = ${tenantId} AND id = ${id} FOR UPDATE`;
-    const [row] = await tx.$queryRaw<Array<{ pid: number }>>`SELECT pg_backend_pid() AS pid`;
-    ready(row!.pid);
-    await released;
-  }, { timeout: 30_000 });
-  const pid = await Promise.race([pidReady, done.then(() => { throw new Error("The lock holder ended early"); })]);
-  return { pid, release, done };
-}
-
-async function waitForBlockedBy(pid: number): Promise<number> {
-  for (let attempt = 0; attempt < 200; attempt += 1) {
-    const [waiter] = await prisma.$queryRaw<Array<{ pid: number }>>`
-      SELECT pid FROM pg_stat_activity WHERE ${pid}::int = ANY(pg_blocking_pids(pid))`;
-    if (waiter) return waiter.pid;
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  throw new Error("Nothing waited on the held lock");
-}
 
 describe("extracted text continuity boundary", () => {
   it("reapplies an earlier text ingest after another ingest changes its convention", async () => {
