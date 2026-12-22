@@ -12,6 +12,10 @@
 #                   match mcp-server so a single token works against both.
 #   ALLOWED_ORIGINS Comma-separated list of front-end origins for CORS,
 #                   e.g. https://one-brain-web.vercel.app
+#   ONE_BRAIN_MCP_URL Public address of the MCP server, handed to users
+#                   by /connect/mcp-config.
+#   EMAIL_FROM      Sender of outbound emails, on a domain you own.
+#   EMAIL_SUPPORT_ADDRESS  Support address shown in every email footer.
 #   PORT            Provided automatically by Railway.
 #
 # Optional:

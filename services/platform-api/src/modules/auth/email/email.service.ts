@@ -6,13 +6,12 @@ import { welcomeTemplate } from './templates/welcome.js';
 import { passwordChangedTemplate } from './templates/password-changed.js';
 import { verifyEmailTemplate } from './templates/verify-email.js';
 import { dataExportTemplate } from './templates/data-export.js';
+import { isLocalEnvironment, settingOrLocalDefault } from '../../../infra/environment.js';
+import { supportAddress } from './support-address.js';
 
 type EmailPayload = { to: string; subject: string; html: string; text: string };
 const PROVIDER_REQUIRED = 'Email provider not configured: set RESEND_API_KEY or EMAIL_SMTP_URL';
-
-function isLocalEmailEnvironment(): boolean {
-  return process.env.NODE_ENV === 'development' || process.env.NODE_ENV === 'test';
-}
+const LOCAL_SENDER = 'OneBrain <noreply@example.com>';
 
 function redactEmailDetails(value: string): string {
   return value
@@ -25,13 +24,15 @@ export class EmailService implements OnModuleInit {
   private readonly logger = new Logger(EmailService.name);
   private transporter: Transporter | null = null;
   private resend: Resend | null = null;
-  private from: string = 'OneBrain <noreply@onebrain.ai>';
+  private from: string = LOCAL_SENDER;
   private etherealTransportPromise: Promise<Transporter> | null = null;
 
   async onModuleInit() {
     const resendKey = process.env.RESEND_API_KEY;
     const smtpUrl = process.env.EMAIL_SMTP_URL;
-    this.from = process.env.EMAIL_FROM ?? this.from;
+    if (!resendKey && !smtpUrl && !isLocalEnvironment()) throw new Error(PROVIDER_REQUIRED);
+    this.from = settingOrLocalDefault('EMAIL_FROM', LOCAL_SENDER);
+    supportAddress();
 
     if (resendKey) {
       this.resend = new Resend(resendKey);
@@ -45,13 +46,12 @@ export class EmailService implements OnModuleInit {
       return;
     }
 
-    if (!isLocalEmailEnvironment()) throw new Error(PROVIDER_REQUIRED);
     this.logger.log('Email: Ethereal dev inbox will initialize on first send');
   }
 
   private logDeliveryFailure(error: unknown, payload: EmailPayload, level: 'warn' | 'error'): void {
     const reason = error instanceof Error ? error.message : String(error);
-    const message = isLocalEmailEnvironment()
+    const message = isLocalEnvironment()
       ? `Email delivery failed: ${reason}\nTo: ${payload.to}\nSubject: ${payload.subject}\nText:\n${payload.text}`
       : `Email delivery failed: ${redactEmailDetails(reason)}\nSubject: ${redactEmailDetails(payload.subject)}`;
     if (level === 'error') this.logger.error(message);
@@ -68,7 +68,7 @@ export class EmailService implements OnModuleInit {
           secure: false,
           auth: { user: testAccount.user, pass: testAccount.pass },
         });
-        if (isLocalEmailEnvironment()) this.logger.log(`Email: using Ethereal dev inbox — ${testAccount.user}`);
+        if (isLocalEnvironment()) this.logger.log(`Email: using Ethereal dev inbox — ${testAccount.user}`);
         return transporter;
       })();
     }
@@ -116,7 +116,7 @@ export class EmailService implements OnModuleInit {
       if (result.error) {
         const reason = `${result.error.name}: ${result.error.message}`;
         this.logDeliveryFailure(new Error(reason), payload, 'error');
-        throw new Error(`Email delivery failed: ${isLocalEmailEnvironment() ? reason : redactEmailDetails(reason)}`);
+        throw new Error(`Email delivery failed: ${isLocalEnvironment() ? reason : redactEmailDetails(reason)}`);
       }
 
       this.logger.log(`Email sent via Resend (id=${result.data?.id ?? 'unknown'})`);
@@ -134,7 +134,7 @@ export class EmailService implements OnModuleInit {
         });
       } catch (error) {
         this.logDeliveryFailure(error, payload, 'error');
-        if (!isLocalEmailEnvironment()) {
+        if (!isLocalEnvironment()) {
           const reason = error instanceof Error ? error.message : String(error);
           throw new Error(`Email delivery failed: ${redactEmailDetails(reason)}`);
         }
@@ -143,7 +143,7 @@ export class EmailService implements OnModuleInit {
       return;
     }
 
-    if (!isLocalEmailEnvironment()) {
+    if (!isLocalEnvironment()) {
       const error = new Error(PROVIDER_REQUIRED);
       this.logDeliveryFailure(error, payload, 'warn');
       throw error;
@@ -159,7 +159,7 @@ export class EmailService implements OnModuleInit {
         text: payload.text,
       });
       const previewUrl = nodemailer.getTestMessageUrl(info);
-      if (previewUrl && isLocalEmailEnvironment()) this.logger.log(`Email preview: ${previewUrl}`);
+      if (previewUrl && isLocalEnvironment()) this.logger.log(`Email preview: ${previewUrl}`);
     } catch (error) {
       this.logDeliveryFailure(error, payload, 'warn');
     }

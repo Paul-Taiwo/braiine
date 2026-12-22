@@ -1,4 +1,7 @@
+import { supportAddress } from '../support-address.js';
+
 export function baseLayout(content: string): string {
+  const support = supportAddress();
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -28,7 +31,7 @@ export function baseLayout(content: string): string {
             <td style="padding:24px 40px;border-top:1px solid #eeeeee;">
               <p style="margin:0;color:#999999;font-size:12px;line-height:1.5;">
                 You're receiving this email because you have an account at OneBrain.<br />
-                If you have questions, reply to this email or contact <a href="mailto:support@onebrain.ai" style="color:#999999;">support@onebrain.ai</a>
+                If you have questions, reply to this email or contact <a href="mailto:${support}" style="color:#999999;">${support}</a>
               </p>
             </td>
           </tr>
