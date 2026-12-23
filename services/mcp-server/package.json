@@ -22,7 +22,7 @@
   },
   "dependencies": {
     "@one-brain/continuity-writes": "workspace:*",
-    "@modelcontextprotocol/sdk": "^1.29.0",
+    "@modelcontextprotocol/sdk": "^1.32.0",
     "@one-brain/auth-middleware": "workspace:*",
     "@one-brain/billing": "workspace:*",
     "@one-brain/context-compiler": "workspace:*",
