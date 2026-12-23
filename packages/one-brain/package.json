@@ -4,7 +4,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Paul-Taiwo/one_brain.git",
+    "url": "git+https://github.com/Paul-Taiwo/braiine.git",
     "directory": "packages/one-brain"
   },
   "type": "commonjs",

@@ -11,7 +11,7 @@ npx braiine
 ```
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Paul-Taiwo/one_brain/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Paul-Taiwo/braiine/main/install.sh | sh
 ```
 
 ## Commands
@@ -25,4 +25,4 @@ curl -fsSL https://raw.githubusercontent.com/Paul-Taiwo/one_brain/main/install.s
 
 Connect Claude Code with `claude mcp add braiine -- npx -y braiine mcp`.
 
-Read the [full guide](https://github.com/Paul-Taiwo/one_brain#run-it-on-your-own-computer) for search modes, what it puts on your computer and how to remove it.
+Read the [full guide](https://github.com/Paul-Taiwo/braiine#run-it-on-your-own-computer) for search modes, what it puts on your computer and how to remove it.

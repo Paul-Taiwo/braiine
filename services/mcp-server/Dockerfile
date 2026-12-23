@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 #
-# Build context MUST be the monorepo root (one_brain/), because the
+# Build context MUST be the monorepo root (braiine/), because the
 # mcp-server package depends on workspace siblings via workspace:*.
 #
 # Example (from repo root):

@@ -173,7 +173,7 @@ export function createHttpApp(options: HttpAppOptions = {}): express.Express {
       authorization_servers: [getAuthServerUrl()],
       bearer_methods_supported: ['header'],
       scopes_supported: ['brain.read', 'brain.write'],
-      resource_documentation: 'https://github.com/Paul-Taiwo/one_brain',
+      resource_documentation: 'https://github.com/Paul-Taiwo/braiine',
     });
   });
 

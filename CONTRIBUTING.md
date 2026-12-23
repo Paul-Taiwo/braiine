@@ -12,8 +12,8 @@ Thank you for your interest in contributing to Braiine!
 
 2. **Clone and Install**
    ```bash
-   git clone https://github.com/Paul-Taiwo/one_brain.git
-   cd one_brain
+   git clone https://github.com/Paul-Taiwo/braiine.git
+   cd braiine
    pnpm install
    ```
 
@@ -97,7 +97,7 @@ Do not add explanatory comments to code. Comments should only be used for a sing
 ## Project Structure
 
 ```
-one_brain/
+braiine/
 ├── services/
 │   ├── mcp-server/          # MCP stdio/HTTP server (17 tools)
 │   ├── platform-api/        # REST API for web app

@@ -133,7 +133,7 @@ npx braiine
 ```
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Paul-Taiwo/one_brain/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Paul-Taiwo/braiine/main/install.sh | sh
 ```
 
 You need Node 22. It runs on macOS and Linux. Windows is not supported yet.
@@ -213,8 +213,8 @@ To host it yourself instead, follow the steps below.
 
 ```bash
 # Clone the repository
-git clone https://github.com/Paul-Taiwo/one_brain.git
-cd one_brain
+git clone https://github.com/Paul-Taiwo/braiine.git
+cd braiine
 
 # Install dependencies
 pnpm install
@@ -272,9 +272,9 @@ For Cursor, add to your MCP settings:
 ```json
 {
   "mcpServers": {
-    "one_brain": {
+    "braiine": {
       "command": "pnpm",
-      "args": ["--silent", "-C", "/path/to/one_brain", "mcp:stdio"],
+      "args": ["--silent", "-C", "/path/to/braiine", "mcp:stdio"],
       "env": {
         "DATABASE_URL": "postgresql://one_brain:one_brain@localhost:55432/one_brain",
         "MCP_DEFAULT_SUB": "your-user-id",
@@ -291,9 +291,9 @@ For Claude Code, add to `~/.config/claude/claude_desktop_config.json`:
 ```json
 {
   "mcpServers": {
-    "one_brain": {
+    "braiine": {
       "command": "pnpm",
-      "args": ["--silent", "-C", "/path/to/one_brain", "mcp:stdio"],
+      "args": ["--silent", "-C", "/path/to/braiine", "mcp:stdio"],
       "env": {
         "DATABASE_URL": "postgresql://one_brain:one_brain@localhost:55432/one_brain",
         "MCP_DEFAULT_SUB": "your-user-id",
@@ -353,7 +353,7 @@ pnpm validate
 ### Project Structure
 
 ```
-one_brain/
+braiine/
 ├── services/
 │   ├── mcp-server/          # MCP stdio/HTTP server
 │   ├── platform-api/        # REST API (NestJS)
@@ -555,6 +555,6 @@ If you use Braiine in your research or project, please cite:
   author = {Taiwo, Paul},
   title = {Braiine: A Continuity Operating Layer for AI Agents},
   year = {2026},
-  url = {https://github.com/Paul-Taiwo/one_brain}
+  url = {https://github.com/Paul-Taiwo/braiine}
 }
 ```
